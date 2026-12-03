@@ -44,7 +44,7 @@ import Testing
         #expect(try status(store, task.id) == .partial)
     }
 
-    @Test func aPauseNoticedLateStillEndsAtItsLimit() throws {
+    @Test func aPauseReadAtFifteenMinutesAndOneSecondEndsAtItsLimit() throws {
         let (store, _, session) = try pausedStore()
         #expect(try store.snapshot(for: day, now: expiry.addingTimeInterval(1)).running == nil)
         let ended = try saved(store, session.id)
