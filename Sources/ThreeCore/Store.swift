@@ -338,6 +338,27 @@ public final class Store: @unchecked Sendable {
                 t.primaryKey(["gapId", "sessionId"])
             }
         }
+        // Indexes only, for reads that run on every reload and every 15 seconds; no table or row changes. Partial
+        // indexes hold just the small open sets (running or unreviewed focus, open exceptions, unclosed plans), so
+        // finding them stays cheap however long the history grows. A read whose order the new plans could change
+        // states that order itself (ORDER BY ... rowid), so results match what the old table scans returned.
+        m.registerMigration("v13-read-indexes") { db in
+            // Stats: events linked to the report's focus sessions, and the others by when they happened.
+            try db.execute(sql: "CREATE INDEX blockEvent_session ON blockEvent(sessionId) WHERE sessionId IS NOT NULL")
+            try db.execute(sql: "CREATE INDEX blockEvent_at ON blockEvent(at)")
+            // blockStatus: today's hits per rule, answered from the index alone.
+            try db.execute(sql: "CREATE INDEX blockEvent_blocked_at ON blockEvent(at, ruleId) WHERE action = 'blocked'")
+            // blockPolicy: exceptions still open.
+            try db.execute(sql: "CREATE INDEX blockEvent_open_exception ON blockEvent(expiresAt) WHERE action = 'unblocked'")
+            // deferredReflections.
+            try db.execute(sql: "CREATE INDEX session_reflection_pending ON session(endedAt, id) WHERE reflectionPending = 1")
+            // dayCloseStatus: running or unreviewed focus that keeps a day open.
+            try db.execute(sql: "CREATE INDEX session_unsettled ON session(startedAt) WHERE endedAt IS NULL OR reflectionPending = 1")
+            // closeEligibleDays.
+            try db.execute(sql: "CREATE INDEX dayPlan_committed_open ON dayPlan(day) WHERE status = 'committed' AND deletedAt IS NULL")
+            // logbook.
+            try db.execute(sql: "CREATE INDEX task_done_at ON task(doneAt) WHERE status = 'done' AND deletedAt IS NULL")
+        }
         return m
     }
 

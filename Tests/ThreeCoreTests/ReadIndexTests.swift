@@ -158,7 +158,100 @@ private struct HotReads: Equatable {
 
 private func tableCounts(_ store: Store) throws -> [String: Int] {
     try store.db.read { db in
-        let tables = try String.fetchAll(db, sql: "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+        let tables = try String.fetchAll(db, sql: "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> 'grdb_migrations'")
         return try Dictionary(uniqueKeysWithValues: tables.map { ($0, try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM \"\($0)\"") ?? 0) })
+    }
+}
+
+// MARK: Query plans
+
+/// The hot reads, written as the Store writes them, with sample arguments. Plans don't depend on the rows:
+/// the database has no ANALYZE statistics.
+private func hotPlans(_ db: Database, today: DayKey) throws -> [String: String] {
+    func plan(_ sql: String, _ arguments: StatementArguments = []) throws -> String {
+        try Row.fetchAll(db, sql: "EXPLAIN QUERY PLAN " + sql, arguments: arguments)
+            .map { $0["detail"] as String }.joined(separator: " | ")
+    }
+    func plan<T>(_ request: QueryInterfaceRequest<T>) throws -> String {
+        let statement = try request.makePreparedRequest(db, forSingleResult: false).statement
+        return try plan(statement.sql, statement.arguments)
+    }
+    let start = today.startDate, end = today.adding(days: 1).startDate
+    return [
+        "blockStatus hits today": try plan("""
+            SELECT ruleId, COUNT(*) AS n FROM blockEvent WHERE action = 'blocked' AND at >= ? GROUP BY ruleId
+            """, [start]),
+        "blockPolicy open exceptions": try plan("""
+            SELECT id, ruleId, reason, expiresAt FROM blockEvent WHERE action = 'unblocked' AND expiresAt > ? ORDER BY +rowid
+            """, [hotNow]),
+        "stats block events": try plan("""
+            SELECT e.at, e.ruleId, e.sessionId, e.action, r.kind AS targetKind, r.value AS targetValue, s.kind AS sessionKind
+            FROM blockEvent e LEFT JOIN blockRule r ON r.id = e.ruleId
+            LEFT JOIN session s ON s.id = e.sessionId
+            WHERE e.sessionId IN (?, ?, ?)
+               OR (e.at >= ? AND e.at < ? AND (s.id IS NULL OR s.kind <> 'focus'))
+            ORDER BY e.at, e.id
+            """, ["a", "b", "c", today.adding(days: -365).startDate, end]),
+        "deferredReflections": try plan(Session.filter(Column("reflectionPending") == true && Column("endedAt") != nil)
+            .order(Column("endedAt"), Column("id"))),
+        "dayCloseStatus unsettled focus": try plan("""
+            SELECT session.* FROM session LEFT JOIN task ON task.id = session.taskId
+            WHERE session.kind = 'focus' AND ((session.startedAt >= ? AND session.startedAt < ?) OR task.dayPlanId = ?)
+              AND (session.endedAt IS NULL OR session.reflectionPending = 1)
+            """, [start, end, "plan"]),
+        "closeEligibleDays": try plan("""
+            SELECT day FROM dayPlan WHERE status = 'committed' AND deletedAt IS NULL AND day <= ?
+            AND (? IS NULL OR day > ?) AND EXISTS (SELECT 1 FROM task WHERE dayPlanId = dayPlan.id AND deletedAt IS NULL)
+            ORDER BY day LIMIT ?
+            """, [today, nil as DayKey?, nil as DayKey?, 8]),
+        "logbook": try plan("""
+            SELECT * FROM task WHERE status = 'done' AND deletedAt IS NULL AND doneAt >= ? ORDER BY doneAt DESC, rowid
+            """, [today.adding(days: -29).startDate]),
+        "tagSummaries links": try plan("""
+            SELECT taskTag.tagId, task.id, task.title, task.status FROM taskTag
+            JOIN task ON task.id = taskTag.taskId WHERE task.deletedAt IS NULL ORDER BY taskTag.rowid
+            """),
+        "running session": try plan(Session.filter(Column("endedAt") == nil)),
+    ]
+}
+
+/// The index each hot read must use once v13 has run.
+private let expectedIndexes: [String: [String]] = [
+    "blockStatus hits today": ["blockEvent_blocked_at"],
+    "blockPolicy open exceptions": ["blockEvent_open_exception"],
+    "stats block events": ["blockEvent_session", "blockEvent_at"],
+    "deferredReflections": ["session_reflection_pending"],
+    "dayCloseStatus unsettled focus": ["session_unsettled"],
+    "closeEligibleDays": ["dayPlan_committed_open"],
+    "logbook": ["task_done_at"],
+]
+
+@Test func hotReadsUseTheV13IndexesOnUpgradedAndFreshDatabases() throws {
+    let today = DayKey(hotNow)
+    let url = readIndexURL()
+    let before: [String: String]
+    do {
+        let old = try Store(url: url, upTo: "v12-sleep-recovery")
+        try seedHotReads(old, today: today)
+        before = try old.db.read { try hotPlans($0, today: today) }
+    }
+    let upgraded = try Store(url: url)
+    let fresh = try Store(url: readIndexURL())
+    for store in [upgraded, fresh] {
+        let after = try store.db.read { try hotPlans($0, today: today) }
+        for (name, indexes) in expectedIndexes {
+            for index in indexes {
+                #expect(after[name]?.contains("INDEX \(index) ") == true, "\(name): \(after[name] ?? "-")")
+            }
+        }
+        // The link order the tag sums depend on still comes from the table itself.
+        #expect(after["tagSummaries links"]?.hasPrefix("SCAN taskTag") == true, "\(after["tagSummaries links"] ?? "-")")
+        let names = try store.db.read { try String.fetchAll($0, sql: "SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL ORDER BY name") }
+        #expect(Set(expectedIndexes.values.flatMap { $0 }).isSubset(of: names))
+        #expect(try store.db.read { try String.fetchAll($0, sql: "SELECT identifier FROM grdb_migrations") }.last == "v13-read-indexes")
+    }
+    let after = try upgraded.db.read { try hotPlans($0, today: today) }
+    for name in before.keys.sorted() {
+        print("PLAN \(name)\n  v12: \(before[name]!)\n  v13: \(after[name]!)")
     }
 }

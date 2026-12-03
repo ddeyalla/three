@@ -75,8 +75,10 @@ extension Store {
             let category = try task.flatMap { try Category.fetchOne(db, key: $0.categoryId) }
             running = RunningFocus(session: s, taskTitle: task?.title, categoryColor: category?.colorHex, strict: task?.strict ?? false)
         }
+        // Oldest first, as the table scan this replaced returned them. "+rowid" sorts the few open exceptions
+        // without letting rowid order steer the plan away from the open-exception index.
         let exceptions = try Row.fetchAll(db, sql: """
-            SELECT id, ruleId, reason, expiresAt FROM blockEvent WHERE action = 'unblocked' AND expiresAt > ?
+            SELECT id, ruleId, reason, expiresAt FROM blockEvent WHERE action = 'unblocked' AND expiresAt > ? ORDER BY +rowid
             """, arguments: [now]).map {
                 BlockException(id: $0["id"], ruleId: $0["ruleId"], reason: $0["reason"] ?? "", expiresAt: $0["expiresAt"])
             }
