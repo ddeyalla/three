@@ -8,9 +8,10 @@ const settle = () => new Promise((r) => setTimeout(r, 20));
 let loads = 0;
 
 function fakeChrome({ tabs = [], session = {} } = {}) {
-  const listeners = { alarm: [], message: [], permissionAdded: [], permissionRemoved: [] };
+  const listeners = { alarm: [], message: [], permissionAdded: [], permissionRemoved: [], tabUpdated: [] };
   const fake = {
-    ports: [], dnr: [], ruleUpdates: 0, tabUpdates: [], alarms: new Map(), session: { ...session }, local: {}, hostAccess: true,
+    ports: [], dnr: [], ruleUpdates: 0, tabUpdates: [], reloads: [], alarms: new Map(), session: { ...session }, local: {}, hostAccess: true,
+    tabUpdated: (tab, info) => listeners.tabUpdated.forEach((f) => f(tab.id, info, tab)),
     fireAlarm: (name) => listeners.alarm.forEach((f) => f({ name })),
     pageMessage: (msg, sender) => listeners.message.forEach((f) => f(msg, sender)),
     changePermission: (allowed) => {
@@ -60,7 +61,12 @@ function fakeChrome({ tabs = [], session = {} } = {}) {
       clear: async (name) => { fake.alarms.delete(name); },
       onAlarm: { addListener: (f) => listeners.alarm.push(f) },
     },
-    tabs: { query: async () => tabs, update: async (tabId, { url }) => { fake.tabUpdates.push({ tabId, url }); } },
+    tabs: {
+      query: async () => tabs,
+      update: async (tabId, { url }) => { fake.tabUpdates.push({ tabId, url }); },
+      reload: async (tabId) => { fake.reloads.push(tabId); },
+      onUpdated: { addListener: (f) => listeners.tabUpdated.push(f) },
+    },
     permissions: {
       contains: async () => fake.hostAccess,
       onAdded: { addListener: (f) => listeners.permissionAdded.push(f) },
@@ -182,4 +188,35 @@ test('a port dropped right after a state still ends disconnected', async () => {
   port.drop();
   await settle();
   assert.equal(fake.session.connected, false);
+});
+
+test('a blocked page Back restores from the back/forward cache is reloaded, so the redirect replaces it', async () => {
+  const fake = await boot();
+  const [port] = fake.ports;
+  port.fromHost(state());
+  await settle();
+  // A restore makes no request, so no rule fires; the tab just finishes loading on the blocked address.
+  fake.tabUpdated({ id: 5, url: 'https://old.reddit.com/r/adhd', status: 'complete' }, { status: 'complete' });
+  await settle();
+  assert.deepEqual(fake.reloads, [5]);
+  assert.deepEqual(fake.tabUpdates, []);
+});
+
+test('only a finished tab on a site in force is reloaded', async () => {
+  const fake = await boot();
+  const [port] = fake.ports;
+  port.fromHost(state());
+  await settle();
+  // Still loading: the rule may be redirecting it now, and a reload then would reload the page before it.
+  fake.tabUpdated({ id: 5, url: 'https://reddit.com/', status: 'loading' }, { status: 'loading' });
+  fake.tabUpdated({ id: 6, url: 'https://example.com/', status: 'complete' }, { status: 'complete' });
+  fake.tabUpdated({ id: 7, url: `chrome-extension://ext/block.html?rule=${REDDIT}`, status: 'complete' }, { status: 'complete' });
+  fake.tabUpdated({ id: 8, status: 'complete' }, { status: 'complete' });
+  await settle();
+  assert.deepEqual(fake.reloads, []);
+  port.fromHost(state({ active: false }));
+  await settle();
+  fake.tabUpdated({ id: 5, url: 'https://reddit.com/', status: 'complete' }, { status: 'complete' });
+  await settle();
+  assert.deepEqual(fake.reloads, []);
 });

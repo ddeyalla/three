@@ -35,6 +35,17 @@ async function sweep(rules) {
     chrome.tabs.update(tabId, { url: chrome.runtime.getURL(blockPagePath(ruleId, true)) }).catch(() => {})));
 }
 
+// Back and Forward can restore a page from the back/forward cache without any request, so no rule fires and a
+// blocked site shows again, even one swept a moment ago. A reload does make a request: the rule redirects it,
+// and the block page takes that history entry instead of adding one, so Back can still leave. Only a finished
+// load counts; while a tab is loading, its rule may be redirecting it, and a reload would reload the page before.
+chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
+  if (info.status !== 'complete' || !/^https?:/.test(tab.url ?? '')) return;
+  serial(async () => {
+    if (tabsToBlock([tab], rulesInForce(await stored(), Date.now())).length) await chrome.tabs.reload(tabId).catch(() => {});
+  });
+});
+
 async function clientId() {
   const { clientId: id } = await chrome.storage.local.get('clientId');
   if (id) return id;
