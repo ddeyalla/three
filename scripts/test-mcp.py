@@ -159,6 +159,10 @@ def run(binary, scratch):
         rpc.call("update_task", {"id": first, "title": " \n "}, error="invalid_input")
         rpc.call("update_task", {"id": first, "strict": False}, error="invalid_input")
         rpc.call("update_task", {"id": first, "notes": "Next action", "title": "Reviewed draft"})
+        # Optional snake_case fields must reach the store, not just pass the schema.
+        rpc.call("update_task", {"id": second, "block_minutes": 45, "category": "Writing"})
+        edited = next(row for row in rpc.call("get_today")["tasks"] if row["task"]["id"] == second)
+        assert edited["task"]["blockMinutes"] == 45 and edited["category"]["name"] == "Writing"
         rpc.call("set_task_strict", {"id": first})
         rpc.call("set_task_strict", {"id": first})
         rpc.call("set_task_strict", {"id": first, "strict": False}, error="invalid_input")
@@ -196,6 +200,7 @@ def run(binary, scratch):
         assert history[0]["note"] == "Made progress" and history[0]["outcome"] == "progress"
         rpc.call("get_history", {"from": "tomorrow", "to": "today"}, error="invalid_input")
         rpc.call("get_history", {"from": "2020-01-01", "to": "today"}, error="invalid_input")
+        assert len(rpc.call("get_stats", {"from": "yesterday"})["days"]) == 2
         rpc.call("start_break", {"minutes": 5})
         rpc.call("stop")
 
@@ -223,6 +228,9 @@ def run(binary, scratch):
         category = rpc.call("upsert_category", {"name": "Research", "color_hex": "#123456"})
         rpc.call("upsert_category", {"id": category["id"], "name": "Deep research", "archived": True})
         assert any(row["name"] == "Deep research" and row["archived"] for row in rpc.call("list_categories"))
+        rpc.call("upsert_category", {"id": category["id"], "color_hex": "#654321", "archived": False})
+        assert any(row["id"] == category["id"] and row["colorHex"] == "#654321" and not row["archived"]
+                   for row in rpc.call("list_categories"))
         rpc.call("upsert_category", {"name": "Missing color"}, error="invalid_input")
         rpc.call("upsert_category", {"name": "Bad color", "color_hex": "red"}, error="invalid_input")
         rpc.call("add_block_rule", {"kind": "domain", "value": "reddit.com"})
