@@ -169,12 +169,11 @@ struct BlockingSettings: View {
 
     private func addPreset(_ preset: BlockPreset) {
         do {
-            try model.store.addBlockPreset(preset)
+            try model.blocker.change { try $0.addBlockPreset(preset) }
             listNote = nil
         } catch {
             listNote = ListNote(message: error.localizedDescription)
         }
-        model.refreshBlocking()
     }
 
     private func addSite(_ text: String) {
@@ -192,7 +191,7 @@ struct BlockingSettings: View {
     /// Typed bundle identifiers and .app paths arrive here as apps, by the same rule as `three block add`.
     private func add(_ target: BlockTarget) {
         do {
-            guard let addition = try model.store.addBlockRulesReportingOutcome([target]).first else { return }
+            guard let addition = try model.blocker.change({ try $0.addBlockRulesReportingOutcome([target]) }).first else { return }
             let rule = addition.rule
             if addition.wasAlreadyBlocked {
                 listNote = ListNote(message: rule.target == target
@@ -207,7 +206,6 @@ struct BlockingSettings: View {
         } catch {
             listNote = ListNote(message: error.localizedDescription)
         }
-        model.refreshBlocking()
     }
 
     private func chooseApps() {
@@ -220,7 +218,8 @@ struct BlockingSettings: View {
         panel.message = "Choose apps to hide during focus."
         guard panel.runModal() == .OK else { return }
         var notes: [String] = []
-        for url in panel.urls {
+        // One transaction per app, so one refusal doesn't undo the others; one re-read after them all.
+        model.blocker.change { store in for url in panel.urls {
             let name = FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
             guard let id = Bundle(url: url)?.bundleIdentifier else {
                 notes.append("\(name) can't be blocked.")
@@ -231,23 +230,21 @@ struct BlockingSettings: View {
                 continue
             }
             do {
-                let addition = try model.store.addBlockRulesReportingOutcome([.app(AppBundleID(parsing: id))]).first
+                let addition = try store.addBlockRulesReportingOutcome([.app(AppBundleID(parsing: id))]).first
                 if addition?.wasAlreadyBlocked == true { notes.append("\(name) is already on your list.") }
             } catch BlockError.protectedApp {
                 notes.append(id.lowercased().hasPrefix("com.deyalla.three") ? "Three can't block itself." : "Three can't block \(name). Your Mac needs it.")
             } catch {
                 notes.append(error.localizedDescription)
             }
-        }
+        } }
         listNote = notes.isEmpty ? nil : ListNote(message: notes.joined(separator: " "))
-        model.refreshBlocking()
     }
 
     /// Removes each rule in turn and stops at the Store's first refusal (blocking started since the button was drawn).
     private func remove(_ rules: [BlockRule]) -> String? {
-        defer { model.refreshBlocking() }
         do {
-            for rule in rules { try model.store.removeBlockRule(rule.id) }
+            try model.blocker.change { store in for rule in rules { try store.removeBlockRule(rule.id) } }
             return nil
         } catch {
             return error.localizedDescription
@@ -345,12 +342,11 @@ struct BlockingSettings: View {
                     .help(lockHelp ?? "Edit these hours")
                     RemoveButton(name: FocusHoursGroup.dayLabel(group.days), locked: locked, lockHelp: lockHelp) {
                         do {
-                            try model.store.removeFocusWindows(group.ids)
+                            try model.blocker.change { try $0.removeFocusWindows(group.ids) }
                             hoursNote = nil
                         } catch {
                             hoursNote = error.localizedDescription
                         }
-                        model.refreshBlocking()
                     }
                 }
             }
@@ -373,13 +369,12 @@ struct BlockingSettings: View {
 
     private func removeConnection(_ setup: ChromeSetup) {
         do {
-            try model.store.removeChromeConnection(setup)
+            try model.blocker.change { try $0.removeChromeConnection(setup) }
             chromeNote = nil
         } catch {
             chromeNote = error.localizedDescription
             showingAdvanced = true
         }
-        model.refreshBlocking()
     }
 }
 
@@ -531,7 +526,7 @@ private struct FocusHoursSheet: View {
             }
             HStack(spacing: Space.sm) {
                 if let group = editor.group {
-                    Button("Remove") { attempt { try model.store.removeFocusWindows(group.ids) } }
+                    Button("Remove") { attempt { try $0.removeFocusWindows(group.ids) } }
                 }
                 Spacer()
                 Button("Cancel") { dismiss() }
@@ -550,20 +545,19 @@ private struct FocusHoursSheet: View {
     }
 
     private func save() {
-        attempt {
+        attempt { store in
             let hours = try FocusHours(days: days, start: start, end: end)
             if let group = editor.group {
-                try model.store.replaceFocusWindows(group.ids, with: hours)
+                try store.replaceFocusWindows(group.ids, with: hours)
             } else {
-                try model.store.addFocusHours(hours)
+                try store.addFocusHours(hours)
             }
         }
     }
 
-    private func attempt(_ change: () throws -> Void) {
+    private func attempt(_ write: (Store) throws -> Void) {
         do {
-            try change()
-            model.refreshBlocking()
+            try model.blocker.change(write)
             dismiss()
         } catch {
             self.error = error.localizedDescription

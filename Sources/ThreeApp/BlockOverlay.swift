@@ -16,7 +16,13 @@ final class BlockOverlayController: NSObject, NSWindowDelegate {
 
     enum Mode { case blocked, unblock }
 
-    private unowned let model: AppModel
+    private let store: Store
+    /// The panel's view, with the app's environment. Set once by AppModel.
+    var content: (Subject, Mode, BlockOverlayController) -> AnyView = { _, _, _ in AnyView(EmptyView()) }
+    /// Brings back the app the person was working in.
+    var returnToWork: () -> Void = {}
+    /// Called after a rule was opened for five minutes and the panel closed.
+    var granted: (BlockRule) -> Void = { _ in }
     private var panel: OverlayPanel?
     private(set) var subject: Subject?
     /// What the panel shows now; Unblock… switches it inside the view.
@@ -26,7 +32,7 @@ final class BlockOverlayController: NSObject, NSWindowDelegate {
     private var pending: (id: UUID, subject: Subject, mode: Mode)?
     private var returnsToWorkApp = true
 
-    init(model: AppModel) { self.model = model }
+    init(store: Store) { self.store = store }
 
     var isVisible: Bool { panel?.isVisible == true }
 
@@ -68,7 +74,7 @@ final class BlockOverlayController: NSObject, NSWindowDelegate {
     private func showPending() {
         guard let pending else { return }
         self.pending = nil
-        guard let policy = try? model.store.blockPolicy(),
+        guard let policy = try? store.blockPolicy(),
               policy.blocked.contains(where: { $0.id == pending.subject.rule.id }) else { return }
         show(pending.subject, mode: pending.mode)
     }
@@ -81,7 +87,7 @@ final class BlockOverlayController: NSObject, NSWindowDelegate {
 
     func backToWork() {
         dismiss()
-        if returnsToWorkApp { model.appBlocker.returnToWork() }
+        if returnsToWorkApp { returnToWork() }
     }
 
     func dismiss() {
@@ -94,13 +100,12 @@ final class BlockOverlayController: NSObject, NSWindowDelegate {
     func grant(reason: String) -> String? {
         guard let subject else { return nil }
         do {
-            _ = try model.store.requestBlockException(ruleId: subject.rule.id, reason: reason)
+            _ = try store.requestBlockException(ruleId: subject.rule.id, reason: reason)
         } catch {
             return error.localizedDescription
         }
         dismiss()
-        model.refreshBlocking()
-        if subject.rule.bundleID != nil { model.appBlocker.release(subject.rule) }
+        granted(subject.rule)
         return nil
     }
 
@@ -110,7 +115,7 @@ final class BlockOverlayController: NSObject, NSWindowDelegate {
         let wasVisible = panel.isVisible
         self.subject = subject
         self.mode = mode
-        let host = NSHostingView(rootView: BlockOverlayView(subject: subject, mode: mode, controller: self).environment(model))
+        let host = NSHostingView(rootView: content(subject, mode, self))
         host.wantsLayer = true
         host.layer?.cornerRadius = Radius.panel
         host.layer?.cornerCurve = .continuous

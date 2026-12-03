@@ -51,8 +51,9 @@ final class AppModel {
     /// A list that appears instead claims `quickAddPending` on appear.
     var quickAddRequest = 0
     var quickAddPending = false
+    let blocker: BlockingCoordinator
     /// The blocker as this Mac enforces it, re-read on every change, at the policy's next change and every few seconds.
-    private(set) var blocking: BlockingState
+    var blocking: BlockingState { blocker.state }
     /// The Settings tab to show, so Blocking Settings… can open it there.
     var settingsTab: SettingsTab = .timer
     /// Set by the menu bar's Set Up Chrome…; the Blocking tab claims it and opens the setup sheet.
@@ -60,8 +61,6 @@ final class AppModel {
 
     @ObservationIgnored private var signalToken: Int32 = 0
     @ObservationIgnored private var ticker: Timer?
-    @ObservationIgnored lazy var appBlocker = AppBlocker(model: self)
-    @ObservationIgnored lazy var blockOverlay = BlockOverlayController(model: self)
     @ObservationIgnored private var systemObservers: [NSObjectProtocol] = []
     @ObservationIgnored private var closeCursor: DayKey?
     @ObservationIgnored private var nextCloseCheck = Date.distantPast
@@ -103,13 +102,18 @@ final class AppModel {
             liveTags = try store.tags()
             deferredReflections = try store.deferredReflections()
             dayCloses = try store.recentDayCloses()
-            blocking = BlockingState(status: try store.blockStatus(now: date), now: date)
+            blocker = try BlockingCoordinator(store: store, clock: { clock().date }, runsSystemEffects: runsSystemEffects)
         } catch {
             fatalError("Three can't open its database: \(error)")
         }
         revision = loadedRevision
         pauseDeadline = snapshot.running?.pauseExpiry
         notifier.runningSessionID = { [weak self] in self?.running?.id }
+        blocker.reportError = { [weak self] in self?.error = $0 }
+        blocker.overlay.content = { [weak self] subject, mode, controller in
+            guard let self else { return AnyView(EmptyView()) }
+            return AnyView(BlockOverlayView(subject: subject, mode: mode, controller: controller).environment(self))
+        }
         reflections.panel.content = { [weak self] presentation in
             guard let self else { return AnyView(EmptyView()) }
             return AnyView(ReflectionView(presentation: presentation, breakMinutes: suggestedBreakMinutes(),
@@ -145,7 +149,7 @@ final class AppModel {
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.reload() }
         }]
-        appBlocker.start()
+        blocker.start()
         refreshBlocking()
         planning.check(now: now)
     }
@@ -159,6 +163,7 @@ final class AppModel {
         ticker = nil
         systemObservers.forEach { NotificationCenter.default.removeObserver($0) }
         systemObservers = []
+        blocker.stop()
     }
 
     var hasRecoveryNotice: Bool { !recovery.reviews.isEmpty || recovery.error != nil }
@@ -240,7 +245,7 @@ final class AppModel {
             if checkDayClose(at: now) { reload(checkClose: false) }
         }
         // A clock set back by more than a tick leaves the last policy in the future, so read it again.
-        if now >= blockingRefreshDue || now < blocking.now.addingTimeInterval(-1) { refreshBlocking() }
+        if now >= blocker.refreshDue || now < blocking.now.addingTimeInterval(-1) { refreshBlocking() }
         try? store.finishBreakIfDue(now: now)
         reconcile()
         reconcileReflection()
@@ -330,33 +335,8 @@ final class AppModel {
         return true
     }
 
-    /// Browser heartbeats are written silently, so connections are re-read this often even when nothing else changes.
-    private static let blockingRecheck: TimeInterval = 15
-
-    private var blockingRefreshDue: Date {
-        min(blocking.policy.nextChange ?? .distantFuture, blocking.now.addingTimeInterval(Self.blockingRecheck))
-    }
-
     /// Re-reads the blocker and applies it: hides apps now in force and closes an overlay whose rule no longer is.
-    func refreshBlocking() {
-        NSTimeZone.resetSystemTimeZone()
-        let at = clock().date
-        do {
-            blocking = BlockingState(status: try store.blockStatus(now: at, calendar: .current), now: at,
-                                     failedAppRuleIDs: appBlocker.failedRuleIDs)
-        } catch {
-            self.error = error.localizedDescription
-            return
-        }
-        if runsSystemEffects {
-            appBlocker.enforce(blocking)
-            blockOverlay.reconcile(with: blocking)
-        }
-    }
-
-    func updateAppBlockingFailures(_ ids: Set<String>) {
-        blocking.failedAppRuleIDs = ids
-    }
+    func refreshBlocking() { blocker.refresh() }
 
     /// Keeps the one pending notification in step with the running session, whoever changed it.
     private func reconcile() {
@@ -476,13 +456,8 @@ final class AppModel {
         reflections.reconcile(running: running, task: runningTask, deferred: deferredReflections, now: now)
     }
 
-    /// Opens the panel where a person asks for one rule for five minutes. Only ever from Three's own UI. The menu that
-    /// offered the rule may have been drawn before blocking ended, the rule opened or a broader rule arrived.
-    func requestUnblock(_ rule: BlockRule) {
-        refreshBlocking()
-        guard let rule = blocking.availableRule(id: rule.id) else { return }
-        blockOverlay.present(.init(rule: rule, appName: rule.bundleID == nil ? nil : rule.name), mode: .unblock)
-    }
+    /// Opens the panel where a person asks for one rule for five minutes. Only ever from Three's own UI.
+    func requestUnblock(_ rule: BlockRule) { blocker.requestUnblock(rule) }
 
     func select(_ row: TaskRow) {
         selectedTaskId = row.id
