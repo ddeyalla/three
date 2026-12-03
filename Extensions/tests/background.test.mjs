@@ -66,6 +66,7 @@ function fakeChrome({ tabs = [], session = {} } = {}) {
       update: async (tabId, { url }) => { fake.tabUpdates.push({ tabId, url }); },
       reload: async (tabId) => { fake.reloads.push(tabId); },
       onUpdated: { addListener: (f) => listeners.tabUpdated.push(f) },
+      onRemoved: { addListener: () => {} },
     },
     permissions: {
       contains: async () => fake.hostAccess,
@@ -200,6 +201,19 @@ test('a blocked page Back restores from the back/forward cache is reloaded, so t
   await settle();
   assert.deepEqual(fake.reloads, [5]);
   assert.deepEqual(fake.tabUpdates, []);
+});
+
+test('a page the rule fails to redirect is reloaded once, not in a loop', async () => {
+  const fake = await boot();
+  const [port] = fake.ports;
+  port.fromHost(state());
+  await settle();
+  // Each reload finishes on the same blocked address, as if no rule redirected it.
+  for (let i = 0; i < 3; i += 1) {
+    fake.tabUpdated({ id: 5, url: 'https://reddit.com/', status: 'complete' }, { status: 'complete' });
+    await settle();
+  }
+  assert.deepEqual(fake.reloads, [5]);
 });
 
 test('only a finished tab on a site in force is reloaded', async () => {

@@ -33,7 +33,7 @@ struct DayTimelineGrid: View {
     private let hourHeight = DayTimelineGrid.hourHeight
     private let gutter: CGFloat = 60
 
-    private static let hourHeight: CGFloat = 60
+    private nonisolated static let hourHeight: CGFloat = 60
 
     /// The hours shown and where each instant sits, worked out once per update: the clock ticks every second, and
     /// every row, block and the now line place themselves from it.

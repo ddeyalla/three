@@ -294,6 +294,8 @@ final class AppModel {
             reconcileReflection()
         } catch {
             self.error = error.localizedDescription
+            // Keep the shown session's deadline, so a reload that failed at the pause limit is tried again next tick.
+            pauseDeadline = snapshot.running?.pauseExpiry
         }
         refreshBlocking()
         planning.refresh()

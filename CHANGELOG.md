@@ -7,7 +7,10 @@
 - `three done` on the running task ends that task's block without recording a focus rating, as the app and MCP already did; `--note` still lands on the block. A task can't be set to `carried` directly; carry it instead.
 - Scheduling a dropped task onto its own day reopens it. Durations with signed parts such as `1h-30m` are rejected, and `three inbox --json` reports real focused minutes. `three tags rename "my tag"` finds the stored `my-tag`.
 - MCP `resume` and `extend` open Three when it is closed, like the CLI.
-- History and Stats read about 6 to 35 times faster: day keys no longer build a date formatter on every use. A year of History went from 1.7 s to 49 ms on the reference fixture, with identical results.
+- History and Stats read about 6 to 35 times faster: day keys no longer build a date formatter on every use. A year of History went from 1.7 s to 49 ms on the reference fixture, with identical results. A year of Stats went from 6.4 s to 187 ms once events are grouped by day and the hot reads have indexes (migration v13).
+- The app reloads once per change instead of twice, and only when the data really changed (migration v14 keeps a data revision).
+- Chrome blocking works again: the native host no longer crashes at launch. Back no longer brings a blocked page back from Chrome's page cache, a very long rule list is trimmed so Chrome still gets a state, and the installed extension is refreshed whenever its files differ, not only on a version change (extension 0.3.2).
+- Two processes opening a brand-new database at once no longer fail, the database is created readable only by you under any `THREE_DB`, and release builds are signed with the hardened runtime.
 - The app no longer opens database write transactions every second while idle; scheduled planning is checked every 30 seconds, and not at all when it is off.
 - Closing a reflection opened with Finish before the block ends no longer silences the block's end. A pause made from the CLI while Three was closed no longer fires a stale "Time's up" banner.
 - Chrome's block page does nothing when another site loads it in a frame, and its "not connected" note no longer hides after a quick disconnect.

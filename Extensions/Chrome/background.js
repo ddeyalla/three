@@ -39,12 +39,20 @@ async function sweep(rules) {
 // blocked site shows again, even one swept a moment ago. A reload does make a request: the rule redirects it,
 // and the block page takes that history entry instead of adding one, so Back can still leave. Only a finished
 // load counts; while a tab is loading, its rule may be redirecting it, and a reload would reload the page before.
+// A tab is reloaded at most once per RELOAD_GAP_MS, so a page the rule fails to redirect cannot reload forever.
+const RELOAD_GAP_MS = 5000;
+const lastReload = new Map();
 chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
   if (info.status !== 'complete' || !/^https?:/.test(tab.url ?? '')) return;
   serial(async () => {
-    if (tabsToBlock([tab], rulesInForce(await stored(), Date.now())).length) await chrome.tabs.reload(tabId).catch(() => {});
+    const now = Date.now();
+    if (now - (lastReload.get(tabId) ?? 0) < RELOAD_GAP_MS) return;
+    if (!tabsToBlock([tab], rulesInForce(await stored(), now)).length) return;
+    lastReload.set(tabId, now);
+    await chrome.tabs.reload(tabId).catch(() => {});
   });
 });
+chrome.tabs.onRemoved.addListener((tabId) => lastReload.delete(tabId));
 
 async function clientId() {
   const { clientId: id } = await chrome.storage.local.get('clientId');

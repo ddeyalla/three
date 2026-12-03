@@ -34,10 +34,11 @@ final class BlockingCoordinator {
         appBlocker.currentState = { [weak self] in self?.state }
         appBlocker.failuresChanged = { [weak self] ids in self?.state.failedAppRuleIDs = ids }
         overlay.returnToWork = { [weak appBlocker] in appBlocker?.returnToWork() }
-        overlay.granted = { [weak self] rule in
+        // Weak: the app blocker holds the overlay, so a strong capture here would keep both alive.
+        overlay.granted = { [weak self, weak appBlocker] rule in
             guard let self else { return }
             refresh()
-            if rule.bundleID != nil { appBlocker.release(rule) }
+            if rule.bundleID != nil { appBlocker?.release(rule) }
         }
     }
 
