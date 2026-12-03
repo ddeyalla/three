@@ -216,6 +216,22 @@ test('a page the rule fails to redirect is reloaded once, not in a loop', async 
   assert.deepEqual(fake.reloads, [5]);
 });
 
+test('a second Back soon after a redirect still reloads the next restored page', async () => {
+  const fake = await boot();
+  const [port] = fake.ports;
+  port.fromHost(state());
+  await settle();
+  const blockPage = { id: 'ext', url: `chrome-extension://ext/block.html?rule=${REDDIT}`, tab: { id: 5 } };
+  fake.tabUpdated({ id: 5, url: 'https://reddit.com/a', status: 'complete' }, { status: 'complete' });
+  await settle();
+  // The reload was redirected: the block page loaded in that tab and reported the hit.
+  fake.pageMessage({ type: 'hit', ruleId: REDDIT }, blockPage);
+  await settle();
+  fake.tabUpdated({ id: 5, url: 'https://reddit.com/b', status: 'complete' }, { status: 'complete' });
+  await settle();
+  assert.deepEqual(fake.reloads, [5, 5]);
+});
+
 test('only a finished tab on a site in force is reloaded', async () => {
   const fake = await boot();
   const [port] = fake.ports;

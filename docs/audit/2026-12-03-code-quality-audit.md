@@ -166,10 +166,10 @@ Every item first marked deferred was fixed, except the two parts noted below. Th
 | Item | What changed |
 | --- | --- |
 | BUG-APP-2 | A paused session past its 15-minute limit ends as `stopped` at the limit, for every reader: the app, CLI, MCP, the blocker, day close and scheduled planning. Timer reads may write that ending (`docs/MCP.md` says which reads write). |
-| BUG-APP-3 | Reproduced first in headless Chrome for Testing with the real host: Back restored the swept page from the back/forward cache with no request. The extension now reloads a tab that finishes loading on a site in force; the rule redirects the reload, and the block page takes that history entry, so Back still leaves. A tab is reloaded at most once per 5 s, so a page the rule fails to redirect cannot loop. No new permission. Limits: the restored page shows for a moment, and a restored form POST asks to resubmit (cancelling leaves the page visible). |
+| BUG-APP-3 | Reproduced first in headless Chrome for Testing with the real host: Back restored the swept page from the back/forward cache with no request. The extension now reloads a tab that finishes loading on a site in force; the rule redirects the reload, and the block page takes that history entry, so Back still leaves. While a reload hasn't reached the block page, that tab is not reloaded again for 5 s, so a page the rule fails to redirect cannot loop; the block page's hit clears the hold, so a second Back soon after still works. Verified in Chrome for Testing with the real host: one entry, two same-site entries with Backs 2 s apart, and a trailing-dot host. No new permission. Limits: the restored page shows for a moment, and a restored form POST asks to resubmit (cancelling leaves the page visible). |
 | BUG-APP-7 | `BrowserState` keeps the oldest rules that fit Chrome's 1 MiB message and 4,000-rule caps and counts the rest in `omittedRules`; `three block status` says so. |
 | CQ-CORE-13 | A soft-deleted plan row is revived as a fresh draft (its tasks stay deleted, its stale commitment is dropped), and a closed day is refused. |
-| PERF-1, PERF-4 | Tag summaries are read off the main thread, only while the Tags view is open. History, Trends, Tags and Day Close are keyed on the data revision and day, and a superseded read is cancelled. |
+| PERF-1, PERF-4 | Tag summaries are read off the main thread, only while the Tags view is open. History, Trends, Tags and Day Close are keyed on the data revision and day; History, Trends and Tags read off the main thread and cancel a superseded read. |
 | PERF-3 | Migration v14 adds a one-row `dataRevision` bumped by triggers on every data table. The app reloads only when the revision moved, so an action reloads once, not twice. |
 | PERF-5 | Stats buckets events by day and tag once, and works out tag focus once per session. |
 | PERF-7 | Migration v13 adds the indexes for the reads that run every reload and every 15 seconds (index-only). |
@@ -203,7 +203,7 @@ Same fixture and driver as the baseline. Read medians measured at 4318d80; the l
 | Metric | Baseline | After round 1 | After round 2 |
 | --- | --- | --- | --- |
 | Open bugs from the original findings | 1 high, 6 med, 9 low | 2 med, 2 low (deferred) | 0. Decisions remain (below) |
-| Tests | 319 Swift + 22 extension | 340 Swift + 24 extension | 400 Swift (295 core, 105 app) + 27 extension, all passing, plus 11 native host checks |
+| Tests | 319 Swift + 22 extension | 340 Swift + 24 extension | 400 Swift (295 core, 105 app) + 28 extension, all passing, plus 11 native host checks |
 | Compiler warnings in tests | 5 | 0 | 0 |
 | Stats 366 days, Store query | 6,423 ms | 1,075 ms | 187 ms |
 | Stats 28 days, Store query | 285 ms | 24 ms | 15 ms |
