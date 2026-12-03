@@ -66,6 +66,8 @@ final class AppModel {
     /// The session whose pending request was last removed because it must not be scheduled, so a long pause
     /// doesn't remove it again every second.
     @ObservationIgnored private var withdrawnSessionID: String?
+    /// Whether the first reconcile has asked for timer requests left from before launch.
+    @ObservationIgnored private var sweptStaleTimers = false
     @ObservationIgnored private var reflectionNote = ""
     @ObservationIgnored lazy var reflection = ReflectionPanelController(model: self)
     @ObservationIgnored lazy var appBlocker = AppBlocker(model: self)
@@ -142,14 +144,6 @@ final class AppModel {
         }
         RunLoop.main.add(ticker, forMode: .common)
         self.ticker = ticker
-        UNUserNotificationCenter.current().getPendingNotificationRequests { [weak self] requests in
-            let identifiers = requests.map(\.identifier)
-            Task { @MainActor in
-                guard let self else { return }
-                let staleTimers = identifiers.filter { UUID(uuidString: $0) != nil && $0 != self.running?.id }
-                self.notifications.removePending(staleTimers)
-            }
-        }
         systemObservers = [NotificationCenter.default.addObserver(
             forName: .NSSystemTimeZoneDidChange, object: nil, queue: .main
         ) { [weak self] _ in
@@ -381,6 +375,14 @@ final class AppModel {
 
     /// Keeps the one pending notification in step with the running session, whoever changed it.
     private func reconcile() {
+        if !sweptStaleTimers {
+            // A request left by a session that ended while Three was closed (`three stop`, an expired pause) would
+            // still fire as "Time's up". Once per launch, drop every timer request that isn't the running session's.
+            sweptStaleTimers = true
+            notifications.pendingTimerIDs { [weak self] ids in
+                Task { @MainActor in self?.removeStaleTimers(ids) }
+            }
+        }
         guard let running, !running.isPaused, !recovery.suspendsReconciliation(for: running), running.remaining(at: now) > 0 else {
             var stale: [String] = []
             if let scheduled = scheduledNotification {
@@ -422,6 +424,13 @@ final class AppModel {
                 self.notificationError = message.map { "Timer reminder could not be scheduled. \($0)" }
             }
         }
+    }
+
+    /// Decided when the pending list arrives, not at launch: the running session's own request stays.
+    private func removeStaleTimers(_ ids: [String]) {
+        let keep = Set([running?.id, scheduledNotification?.id].compactMap { $0 })
+        let stale = ids.filter { !keep.contains($0) }
+        if !stale.isEmpty { notifications.removePending(stale) }
     }
 
     func retryTimerNotification() {

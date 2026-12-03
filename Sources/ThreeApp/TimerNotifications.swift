@@ -7,6 +7,8 @@ struct TimerNotificationDelivery {
     var removePending: ([String]) -> Void
     var removeDelivered: ([String]) -> Void
     var add: (UNNotificationRequest, @escaping @Sendable (String?) -> Void) -> Void
+    /// Hands the identifiers of every pending timer request to the closure, on any queue.
+    var pendingTimerIDs: (@escaping @Sendable ([String]) -> Void) -> Void = { $0([]) }
 
     static var system: Self {
         let center = UNUserNotificationCenter.current()
@@ -14,7 +16,17 @@ struct TimerNotificationDelivery {
                     removeDelivered: { center.removeDeliveredNotifications(withIdentifiers: $0) },
                     add: { request, completion in
                         center.add(request) { completion($0.map { String($0.localizedDescription.prefix(400)) }) }
+                    },
+                    pendingTimerIDs: { completion in
+                        center.getPendingNotificationRequests { completion(timerIDs(in: $0)) }
                     })
+    }
+
+    /// Timer requests among `requests`: those carrying a timer identity, or named by a session id as older builds
+    /// named them. Planning notices ("planning.<day>") and anything else are left alone.
+    nonisolated static func timerIDs(in requests: [UNNotificationRequest]) -> [String] {
+        requests.filter { TimerNotificationIdentity(userInfo: $0.content.userInfo) != nil || UUID(uuidString: $0.identifier) != nil }
+            .map(\.identifier)
     }
 }
 

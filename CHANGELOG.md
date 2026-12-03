@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- A pause that reaches 15 minutes now ends the session as `stopped` at the 15-minute mark, with that time counted as paused and the task left partial, whether or not Three is open. `three status`, MCP `get_status`, the browser blocker, day close and scheduled planning all agree; `resume` after that reports "Nothing is running."
+- A pause that reaches 15 minutes now ends the session as `stopped` at the 15-minute mark, with that time counted as paused and the task left partial, whether or not Three is open. `three status`, MCP `get_status`, the browser blocker, day close and scheduled planning all agree; `resume` after that reports "Nothing is running." The app no longer shows a stale "Time's up" for a session that ended while it was closed.
 - Replanning a day (`three plan`, MCP `plan_day`) no longer deletes accepted carry-over copies or tasks you marked done without a timer. Only untouched to-do tasks are replaced, so a replan can now be refused when kept tasks fill the five slots.
 - `three done` on the running task ends that task's block without recording a focus rating, as the app and MCP already did; `--note` still lands on the block. A task can't be set to `carried` directly; carry it instead.
 - Scheduling a dropped task onto its own day reopens it. Durations with signed parts such as `1h-30m` are rejected, and `three inbox --json` reports real focused minutes. `three tags rename "my tag"` finds the stored `my-tag`.

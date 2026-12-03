@@ -12,6 +12,8 @@ private final class TimerFixture {
     var seconds: TimeInterval = 0
     var pendingRemovals: [String] = []
     var requests: [UNNotificationRequest] = []
+    /// Timer requests the notification centre still holds from before this launch.
+    var pendingTimers: [String] = []
 
     init() throws {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("three-app-timer-\(UUID().uuidString)")
@@ -33,7 +35,8 @@ private final class TimerFixture {
         AppModel(store: store, clock: { self.instant }, notifications: TimerNotificationDelivery(
             removePending: { self.pendingRemovals += $0 },
             removeDelivered: { _ in },
-            add: { request, _ in self.requests.append(request) }
+            add: { request, _ in self.requests.append(request) },
+            pendingTimerIDs: { $0(self.pendingTimers) }
         ), runsSystemEffects: false)
     }
 
@@ -41,6 +44,44 @@ private final class TimerFixture {
 }
 
 @Suite @MainActor struct AppModelTimerTests {
+    /// `three stop` while Three was closed leaves the ended session's "Time's up" request pending. The first
+    /// reconcile after launch removes it and keeps the running session's own request.
+    @Test func theFirstReconcileRemovesTimerRequestsLeftByEndedSessions() async throws {
+        let fixture = try TimerFixture()
+        defer { fixture.cleanup() }
+        let ended = try fixture.focus(minutes: 25)
+        try fixture.store.stop(now: fixture.start.addingTimeInterval(60))
+        let running = try fixture.store.startFocus(taskId: ended.taskId, minutes: 25, now: fixture.start.addingTimeInterval(120))
+        fixture.pendingTimers = [ended.id, running.id]
+        fixture.seconds = 180
+        let model = fixture.model()
+        defer { model.shutdown() }
+        for _ in 0..<20 where !fixture.pendingRemovals.contains(ended.id) { await Task.yield() }
+        #expect(fixture.pendingRemovals.contains(ended.id))
+        #expect(!fixture.pendingRemovals.contains(running.id))
+        #expect(fixture.requests.map(\.identifier) == [running.id])
+        // Only once per launch: later reconciles don't ask again.
+        fixture.pendingTimers = [UUID().uuidString]
+        fixture.seconds += 1
+        model.tick()
+        for _ in 0..<5 { await Task.yield() }
+        #expect(fixture.pendingRemovals.filter { $0 != ended.id }.isEmpty)
+    }
+
+    @Test func onlyTimerRequestsCountAsTimers() throws {
+        let fixture = try TimerFixture()
+        defer { fixture.cleanup() }
+        let session = try fixture.focus(minutes: 25)
+        let timer = UNMutableNotificationContent()
+        timer.userInfo = TimerNotificationIdentity(session: session).userInfo
+        let requests = [
+            UNNotificationRequest(identifier: session.id, content: timer, trigger: nil),
+            UNNotificationRequest(identifier: "11111111-2222-3333-4444-555555555555", content: UNNotificationContent(), trigger: nil),
+            UNNotificationRequest(identifier: "planning.2026-11-03", content: UNNotificationContent(), trigger: nil),
+        ]
+        #expect(TimerNotificationDelivery.timerIDs(in: requests) == [session.id, "11111111-2222-3333-4444-555555555555"])
+    }
+
     /// The app wakes once at the pause's limit: the stop is persisted then, and the screen shows it.
     @Test func aPauseEndsAtItsLimitInTheApp() throws {
         let fixture = try TimerFixture()
