@@ -67,6 +67,27 @@ public struct DaySnapshot: Sendable {
     }
 }
 
+/// Where `Store.carry(_:to:)` puts accepted work.
+public enum CarryDestination: Equatable, Sendable {
+    /// An explicit later day.
+    case day(DayKey)
+    /// The day after the task's own plan day, even when that day has passed: MCP `carry_task` without a date,
+    /// and the app's "Push to tomorrow".
+    case dayAfterPlan
+    /// "Tomorrow" from where you stand: work from `today` or an earlier day goes to `today` + 1, never to a day
+    /// that has already passed; work planned after today moves to the day after its own. The CLI's `three tomorrow`.
+    case tomorrow(today: DayKey)
+
+    /// nil only for `dayAfterPlan` when the task has no plan day.
+    func resolved(sourceDay: DayKey?) -> DayKey? {
+        switch self {
+        case .day(let day): day
+        case .dayAfterPlan: sourceDay?.adding(days: 1)
+        case .tomorrow(let today): max(sourceDay ?? today, today).adding(days: 1)
+        }
+    }
+}
+
 public struct NewTask: Sendable {
     public var title: String
     public var category: String
@@ -92,10 +113,18 @@ public struct NewTask: Sendable {
 }
 
 extension Store {
+    /// Every Store write goes through here: one write transaction, then the cross-process change signal.
     @discardableResult
     func write<T>(_ body: (Database) throws -> T) throws -> T {
+        try write(signalIf: { _ in true }, body)
+    }
+
+    /// A write that signals only when `changed` says its result changed something. Writes that run on a timer
+    /// (planning claims and notices, day close) use this, so an idle tick doesn't make the app reload.
+    @discardableResult
+    func write<T>(signalIf changed: (T) -> Bool, _ body: (Database) throws -> T) throws -> T {
         let result = try db.write(body)
-        ChangeSignal.post(databasePath: db.path)
+        if changed(result) { ChangeSignal.post(databasePath: db.path) }
         return result
     }
 
@@ -112,7 +141,7 @@ extension Store {
             let start = day.startDate, end = day.adding(days: 1).startDate
             let sessions = try Session.filter(Column("startedAt") >= start && Column("startedAt") < end)
                 .order(Column("startedAt")).fetchAll(db)
-            let running = try Session.filter(Column("endedAt") == nil).fetchOne(db)
+            let running = try runningSession(db)
             let now = Date()
             let rows = try self.rows(for: tasks, db, now: now)
             var runningTask = rows.first { $0.id == running?.taskId }
@@ -294,13 +323,12 @@ extension Store {
                 catch ThreeError.tooManyTasks where kept > 0 { throw ThreeError.replanFull(kept: kept) }
             }
             plan.source = source
-            plan.updatedAt = Date()
             if commit {
-                try captureCommitment(plan, at: plan.updatedAt, db)
-                plan.status = .committed
-                plan.committedAt = plan.committedAt ?? plan.updatedAt
+                try commitPlan(&plan, at: Date(), db)
+            } else {
+                plan.updatedAt = Date()
+                try plan.update(db)
             }
-            try plan.update(db)
         }
     }
 
@@ -310,12 +338,19 @@ extension Store {
                 throw ThreeError.invalid("No plan for \(day).")
             }
             try requireEditable(plan)
-            try captureCommitment(plan, at: Date(), db)
-            plan.status = .committed
-            plan.committedAt = plan.committedAt ?? Date()
-            plan.updatedAt = Date()
-            try plan.update(db)
+            try commitPlan(&plan, at: Date(), db)
         }
+    }
+
+    /// The one "commit a plan" transition: freeze the commitment snapshot (drafts only), mark the plan committed and
+    /// stamp when. An existing `committedAt` (a legacy date merge can leave one on a draft) is kept, unless
+    /// `restamp` is set: starting focus on a draft has always stamped the moment work began.
+    func commitPlan(_ plan: inout DayPlan, at now: Date, restamp: Bool = false, _ db: Database) throws {
+        try captureCommitment(plan, at: now, db)
+        plan.status = .committed
+        plan.committedAt = restamp ? now : plan.committedAt ?? now
+        plan.updatedAt = now
+        try plan.update(db)
     }
 
     /// `sessionNote` lands on the task's running focus block when this status change ends it.
@@ -395,6 +430,8 @@ extension Store {
 
     // MARK: Timer
 
+    /// The running timer, if any. Every "what is running" read goes through here, so the rule for which session
+    /// counts as running lives in one place.
     func runningSession(_ db: Database) throws -> Session? {
         try Session.filter(Column("endedAt") == nil).fetchOne(db)
     }
@@ -452,38 +489,28 @@ extension Store {
         try task.update(db)
         // Starting work on a draft is the commitment.
         if let planId = task.dayPlanId, var plan = try DayPlan.fetchOne(db, key: planId), plan.status == .draft {
-            try captureCommitment(plan, at: now, db)
-            plan.status = .committed
-            plan.committedAt = now
-            plan.updatedAt = now
-            try plan.update(db)
+            try commitPlan(&plan, at: now, restamp: true, db)
         }
         return s
     }
 
-    /// Moves an open task to tomorrow's plan; today keeps it as `carried`.
+    /// Same as `carry(id, to: .dayAfterPlan)`. Kept for the app's "Push to tomorrow".
     @discardableResult
     public func pushToTomorrow(_ id: String, now: Date = Date()) throws -> FocusTask {
-        try carry(id, to: nil, now: now)
+        try carry(id, to: .dayAfterPlan, now: now)
     }
 
-    /// "Tomorrow" from where you stand: work from today or an earlier day goes to `today` + 1, never to a
-    /// day that has already passed. Work planned after today moves to the day after its own.
-    @discardableResult
-    public func carryForward(_ id: String, today: DayKey = .today, now: Date = Date()) throws -> FocusTask {
-        let source = try db.read { db in
-            try DayKey.fetchOne(db, sql: "SELECT day FROM dayPlan JOIN task ON task.dayPlanId = dayPlan.id WHERE task.id = ?", arguments: [id])
-        }
-        return try carry(id, to: max(source ?? today, today).adding(days: 1), now: now)
-    }
-
-    /// Accepts unfinished work onto a later day without moving its focus history.
+    /// Same as `carry(id, to: .day(day))`. Kept for the app's Accept.
     @discardableResult
     public func carryTask(_ id: String, to day: DayKey, now: Date = Date()) throws -> FocusTask {
-        try carry(id, to: day, now: now)
+        try carry(id, to: .day(day), now: now)
     }
 
-    private func carry(_ id: String, to day: DayKey?, now: Date) throws -> FocusTask {
+    /// Accepts unfinished work onto a later day without moving its focus history: the source becomes
+    /// `carried` and a copy with its steps and tags joins the destination. Repeating the same carry returns
+    /// the same copy. The destination is resolved in the same transaction as the carry.
+    @discardableResult
+    public func carry(_ id: String, to destination: CarryDestination, now: Date = Date()) throws -> FocusTask {
         try write { db in
             if let decision = try CarryDecision.fetchOne(db, key: id) {
                 guard decision.decision == .accepted, let copyId = decision.copyTaskId,
@@ -495,22 +522,16 @@ extension Store {
                     let day = decision.destinationDay.map { " on \($0)" } ?? ""
                     throw ThreeError.invalid("That work was carried\(day), but its copy there was removed.")
                 }
-                let destination: DayKey
-                if let day {
-                    destination = day
-                } else {
-                    guard let sourceDay = try DayKey.fetchOne(db, sql: "SELECT day FROM dayPlan JOIN task ON task.dayPlanId = dayPlan.id WHERE task.id = ?", arguments: [id]) else {
-                        throw ThreeError.noSuchTask(id)
-                    }
-                    destination = sourceDay.adding(days: 1)
-                }
-                if decision.destinationDay != destination {
+                // The source's day, even if that plan was deleted since.
+                let sourceDay = try DayKey.fetchOne(db, sql: "SELECT day FROM dayPlan JOIN task ON task.dayPlanId = dayPlan.id WHERE task.id = ?", arguments: [id])
+                guard let day = destination.resolved(sourceDay: sourceDay) else { throw ThreeError.noSuchTask(id) }
+                if decision.destinationDay != day {
                     throw ThreeError.invalid("That work has already been accepted onto another day.")
                 }
                 return copy
             }
             var (t, plan) = try carrySource(id, db)
-            let destination = day ?? plan.day.adding(days: 1)
+            guard let destination = destination.resolved(sourceDay: plan.day) else { throw ThreeError.noSuchTask(id) }
             guard destination > plan.day else { throw ThreeError.invalid("Carry unfinished work to a later day.") }
             let target = try planRow(destination, source: .app, db)
             try requireEditable(target)
@@ -608,34 +629,40 @@ extension Store {
         }
     }
 
-    /// Ends the running focus session with the reflection answers.
+    /// Ends the running focus session with the reflection answers, then does what `ending` says and records the
+    /// break choice it implies.
     public func finishFocus(outcome: Outcome, rating: FocusRating, note: String?, markTaskDone: Bool,
-                            expectedSession: Session? = nil, continuation: FocusContinuation = .stop,
-                            breakDecision: BreakDecision? = nil,
+                            expectedSession: Session? = nil, then ending: FocusEnding = .stop,
                             now: Date = Date()) throws {
+        try finishFocus(outcome: outcome, rating: rating, note: note, markTaskDone: markTaskDone,
+                        expectedSession: expectedSession, ending: .success(ending), now: now)
+    }
+
+    /// The older shape, kept for the app's reflection panel: a continuation plus an optional break decision that
+    /// must agree with it. A disagreeing pair is refused after the running-session checks, before anything is written.
+    public func finishFocus(outcome: Outcome, rating: FocusRating, note: String?, markTaskDone: Bool,
+                            expectedSession: Session? = nil, continuation: FocusContinuation,
+                            breakDecision: BreakDecision? = nil, now: Date = Date()) throws {
+        try finishFocus(outcome: outcome, rating: rating, note: note, markTaskDone: markTaskDone,
+                        expectedSession: expectedSession,
+                        ending: Result { try FocusEnding(continuation, breakDecision: breakDecision) }, now: now)
+    }
+
+    private func finishFocus(outcome: Outcome, rating: FocusRating, note: String?, markTaskDone: Bool,
+                             expectedSession: Session?, ending: Result<FocusEnding, any Error>, now: Date) throws {
         try write { db in
             guard var s = try runningSession(db), s.kind == .focus else { throw ThreeError.noRunningSession }
             if let expectedSession, !ReflectionPrompt(session: expectedSession, openedAt: now).matches(s) {
                 throw ThreeError.invalid("This focus block changed. Open its reflection again.")
             }
+            let ending = try ending.get()
             try finishFocus(&s, outcome: outcome, rating: rating, note: note, markTaskDone: markTaskDone, now: now, db)
-            switch continuation {
-            case .stop: break
-            case .break: try startBreak(minutes: nil, now: now, db)
-            case .task(let id): try startFocus(taskId: id, now: now, db)
+            switch ending {
+            case .stop, .stopSkippingBreak: break
+            case .takeBreak: try startBreak(minutes: nil, now: now, db)
+            case .startTask(let id): try startFocus(taskId: id, now: now, db)
             }
-            let decision: BreakDecision? = switch continuation {
-            case .break: .taken
-            case .task: .skipped
-            case .stop: breakDecision
-            }
-            if case .stop = continuation, breakDecision == .taken {
-                throw ThreeError.invalid("Start a break to record it as taken.")
-            }
-            if let breakDecision, let decision, breakDecision != decision {
-                throw ThreeError.invalid("The break decision does not match the continuation.")
-            }
-            if let decision {
+            if let decision = ending.breakDecision {
                 try RecordedBreakDecision(sessionId: s.id, decision: decision, decidedAt: now).insert(db)
             }
         }

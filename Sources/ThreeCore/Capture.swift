@@ -49,7 +49,7 @@ extension Store {
     public func schedule(_ id: String, on day: DayKey?) throws {
         try write { db in
             var t = try editableTask(id, db)
-            if try Session.filter(Column("endedAt") == nil && Column("taskId") == id).fetchCount(db) > 0 {
+            if try runningSession(db)?.taskId == id {
                 throw ThreeError.invalid("Finish the running block before moving its task.")
             }
             let plan = try day.map { try planRow($0, source: .app, db) }

@@ -255,8 +255,8 @@ private struct ThreeMCP: Sendable {
             let status = TaskStatus(rawValue: try a.requiredString("status"))!
             try store.updateTask(a.requiredString("id"), status: status, notes: a.string("note"))
         case .carryTask:
-            if a.string("date") != nil { return try result(store.carryTask(a.requiredString("id"), to: a.day("date"))) }
-            return try result(store.pushToTomorrow(a.requiredString("id")))
+            let id = try a.requiredString("id")
+            return try result(store.carry(id, to: a.string("date") == nil ? .dayAfterPlan : .day(a.day("date"))))
         case .dismissCarry: return try result(store.dismissCarry(a.requiredString("id")))
         case .getDayClose: return try result(store.dayCloseSummary(for: a.day("date")))
         case .closeDay: return try result(store.closeDay(a.day("date")))

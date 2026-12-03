@@ -330,7 +330,7 @@ private func statsEvent(_ store: Store, rule: String, session: String?, at: Stri
     try store.stop(now: at.addingTimeInterval(900))
     try store.startFocus(taskId: task.id, now: at.addingTimeInterval(1200))
     try store.finishFocus(outcome: .progress, rating: .focused, note: nil, markTaskDone: false,
-                          breakDecision: .skipped, now: at.addingTimeInterval(1800))
+                          then: .stopSkippingBreak, now: at.addingTimeInterval(1800))
     try store.startFocus(taskId: task.id, now: at.addingTimeInterval(2100))
     try store.stop(now: at.addingTimeInterval(2400))
     try store.startFocus(taskId: task.id, now: at.addingTimeInterval(2700))

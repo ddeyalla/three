@@ -339,7 +339,7 @@ struct Tomorrow: ParsableCommand {
     @Argument(help: "Task number or id.") var task: String
     func run() throws {
         let s = try store()
-        try s.carryForward(s.resolveTask(task).id)
+        try s.carry(s.resolveTask(task).id, to: .tomorrow(today: .today))
         printDay(try s.snapshot())
     }
 }
@@ -640,7 +640,7 @@ struct CarryCommand: ParsableCommand {
     @OptionGroup var common: Common
 
     func run() throws {
-        let task = try store().carryTask(id, to: date.day())
+        let task = try store().carry(id, to: .day(date.day()))
         if common.json { return try emit(task) }
         print("Accepted \(task.title) [\(task.id)].")
     }

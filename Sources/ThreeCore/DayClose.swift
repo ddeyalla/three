@@ -229,9 +229,7 @@ extension Store {
     @discardableResult
     public func closeDay(_ day: DayKey = .today, now: Date = Date(),
                          pendingRecovery: DayCloseRecoveryCheck? = nil) throws -> DayCloseResult {
-        let outcome = try db.write { try closeDay(day, now: now, pendingRecovery: pendingRecovery, $0) }
-        if outcome.didClose { ChangeSignal.post(databasePath: db.path) }
-        return outcome.result
+        try write(signalIf: { $0.didClose }) { try closeDay(day, now: now, pendingRecovery: pendingRecovery, $0) }.result
     }
 
     private func closeDay(_ day: DayKey, now: Date, pendingRecovery: DayCloseRecoveryCheck?,
@@ -258,7 +256,7 @@ extension Store {
     public func closeEligibleDays(now: Date = Date(), limit: Int = 7, after: DayKey? = nil,
                                   pendingRecovery: DayCloseRecoveryCheck? = nil) throws -> DayCloseBatch {
         guard (1...31).contains(limit) else { throw ThreeError.invalid("Close 1 to 31 days at a time.") }
-        let outcome = try db.write { db in
+        return try write(signalIf: { $0.didClose }) { db in
             let days = try DayKey.fetchAll(db, sql: """
                 SELECT day FROM dayPlan WHERE status = 'committed' AND deletedAt IS NULL AND day <= ?
                 AND (? IS NULL OR day > ?) AND EXISTS (SELECT 1 FROM task WHERE dayPlanId = dayPlan.id AND deletedAt IS NULL)
@@ -271,9 +269,7 @@ extension Store {
                 return DayCloseAttempt(day: day, result: outcome.result)
             }
             return (batch: DayCloseBatch(attempts: attempts, nextAfter: days.count > limit ? attempts.last?.day : nil), didClose: didClose)
-        }
-        if outcome.didClose { ChangeSignal.post(databasePath: db.path) }
-        return outcome.batch
+        }.batch
     }
 
     public func recentDayCloses(limit: Int = 31) throws -> [DayCloseSummary] {

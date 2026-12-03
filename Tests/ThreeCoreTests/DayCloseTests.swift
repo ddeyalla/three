@@ -43,7 +43,7 @@ private func closeTask(_ store: Store, day: DayKey = closeDay, title: String = "
         try store.pause(now: at.addingTimeInterval(300))
         try store.resume(now: at.addingTimeInterval(420))
         try store.finishFocus(outcome: .progress, rating: .focused, note: "Keep history", markTaskDone: false,
-                              breakDecision: .skipped, now: at.addingTimeInterval(720))
+                              then: .stopSkippingBreak, now: at.addingTimeInterval(720))
         #expect(try store.closeDay(closeDay, now: closeDue.addingTimeInterval(-1)) == .notEligible(.notDue))
         let first = try store.closeDay(closeDay, now: closeDue)
         guard case .closed(let summary) = first else { Issue.record("Expected durable close"); return }
@@ -455,7 +455,7 @@ private func closeTask(_ store: Store, day: DayKey = closeDay, title: String = "
         #expect(try store.snapshot(for: closeDay).running == running)
         #expect(throws: ThreeError.self) {
             try store.finishFocus(outcome: .progress, rating: .okay, note: nil, markTaskDone: false,
-                                  breakDecision: .taken, now: start.addingTimeInterval(60))
+                                  continuation: .stop, breakDecision: .taken, now: start.addingTimeInterval(60))
         }
         try store.finishFocus(outcome: .progress, rating: .okay, note: nil, markTaskDone: false,
                               continuation: .break, now: start.addingTimeInterval(60))

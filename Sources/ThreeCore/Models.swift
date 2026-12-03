@@ -192,6 +192,39 @@ public enum FocusContinuation: Sendable {
     case task(String)
 }
 
+/// What follows a finished focus block, with the break choice it implies. Only the legal pairs exist, so a break
+/// can't be "taken" without starting one, or "skipped" while one starts.
+public enum FocusEnding: Equatable, Sendable {
+    /// Stop. No break choice is recorded.
+    case stop
+    /// Stop, and record that the suggested break was skipped.
+    case stopSkippingBreak
+    /// Start the suggested break, recorded as taken.
+    case takeBreak
+    /// Start this task straight away, recording the break as skipped.
+    case startTask(String)
+
+    public var breakDecision: BreakDecision? {
+        switch self {
+        case .stop: nil
+        case .stopSkippingBreak, .startTask: .skipped
+        case .takeBreak: .taken
+        }
+    }
+
+    /// The older continuation plus break decision, refusing a pair that disagrees.
+    public init(_ continuation: FocusContinuation, breakDecision: BreakDecision?) throws {
+        switch (continuation, breakDecision) {
+        case (.stop, nil): self = .stop
+        case (.stop, .skipped?): self = .stopSkippingBreak
+        case (.stop, .taken?): throw ThreeError.invalid("Start a break to record it as taken.")
+        case (.break, nil), (.break, .taken?): self = .takeBreak
+        case (.task(let id), nil), (.task(let id), .skipped?): self = .startTask(id)
+        case (.break, .skipped?), (.task, .taken?): throw ThreeError.invalid("The break decision does not match the continuation.")
+        }
+    }
+}
+
 /// One timer run. At most one row has `endedAt == nil`; that row is the running timer.
 public struct Session: Codable, Hashable, Identifiable, FetchableRecord, PersistableRecord, Sendable {
     public static let databaseTableName = "session"
