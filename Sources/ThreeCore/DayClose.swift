@@ -4,6 +4,10 @@ import GRDB
 public struct DayCloseSettings: Codable, Equatable, Sendable {
     public var closeMinute: Int = 22 * 60
     public init() {}
+
+    func validate() throws {
+        guard ClockTime(minuteOfDay: closeMinute) != nil else { throw ThreeError.invalid("Choose a time within the day.") }
+    }
 }
 
 public struct CommittedTask: Codable, Equatable, Sendable {
@@ -148,21 +152,11 @@ extension Store {
     }
 
     func dayCloseSettings(_ db: Database) throws -> DayCloseSettings {
-        guard let value = try String.fetchOne(db, sql: "SELECT value FROM preference WHERE key = 'dayClose'") else {
-            return DayCloseSettings()
-        }
-        let settings = try JSONDecoder().decode(DayCloseSettings.self, from: Data(value.utf8))
-        guard (0..<1440).contains(settings.closeMinute) else { throw ThreeError.invalid("Choose a time within the day.") }
-        return settings
+        try stored(DayCloseSettings.self, db)
     }
 
     public func setDayCloseSettings(_ settings: DayCloseSettings) throws {
-        guard (0..<1440).contains(settings.closeMinute) else { throw ThreeError.invalid("Choose a time within the day.") }
-        let json = String(decoding: try JSONEncoder().encode(settings), as: UTF8.self)
-        try write { db in
-            try db.execute(sql: "INSERT INTO preference(key, value) VALUES('dayClose', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                           arguments: [json])
-        }
+        try save(settings)
     }
 
     func captureCommitment(_ plan: DayPlan, at now: Date, _ db: Database) throws {
@@ -174,7 +168,8 @@ extension Store {
                        arguments: [plan.id, now, json])
     }
 
-    public func planCommitment(for day: DayKey) throws -> PlanCommitment? {
+    /// The frozen commitment for a day. Internal: only tests read it directly; stats and history read it themselves.
+    func planCommitment(for day: DayKey) throws -> PlanCommitment? {
         try db.read { db in
             guard let plan = try DayPlan.filter(Column("day") == day && Column("deletedAt") == nil).fetchOne(db) else { return nil }
             return try planCommitment(plan.id, db)
@@ -229,9 +224,7 @@ extension Store {
     @discardableResult
     public func closeDay(_ day: DayKey = .today, now: Date = Date(),
                          pendingRecovery: DayCloseRecoveryCheck? = nil) throws -> DayCloseResult {
-        let outcome = try db.write { try closeDay(day, now: now, pendingRecovery: pendingRecovery, $0) }
-        if outcome.didClose { ChangeSignal.post(databasePath: db.path) }
-        return outcome.result
+        try write(signalIf: { $0.didClose }) { try closeDay(day, now: now, pendingRecovery: pendingRecovery, $0) }.result
     }
 
     private func closeDay(_ day: DayKey, now: Date, pendingRecovery: DayCloseRecoveryCheck?,
@@ -258,7 +251,7 @@ extension Store {
     public func closeEligibleDays(now: Date = Date(), limit: Int = 7, after: DayKey? = nil,
                                   pendingRecovery: DayCloseRecoveryCheck? = nil) throws -> DayCloseBatch {
         guard (1...31).contains(limit) else { throw ThreeError.invalid("Close 1 to 31 days at a time.") }
-        let outcome = try db.write { db in
+        return try write(signalIf: { $0.didClose }) { db in
             let days = try DayKey.fetchAll(db, sql: """
                 SELECT day FROM dayPlan WHERE status = 'committed' AND deletedAt IS NULL AND day <= ?
                 AND (? IS NULL OR day > ?) AND EXISTS (SELECT 1 FROM task WHERE dayPlanId = dayPlan.id AND deletedAt IS NULL)
@@ -271,9 +264,7 @@ extension Store {
                 return DayCloseAttempt(day: day, result: outcome.result)
             }
             return (batch: DayCloseBatch(attempts: attempts, nextAfter: days.count > limit ? attempts.last?.day : nil), didClose: didClose)
-        }
-        if outcome.didClose { ChangeSignal.post(databasePath: db.path) }
-        return outcome.batch
+        }.batch
     }
 
     public func recentDayCloses(limit: Int = 31) throws -> [DayCloseSummary] {
@@ -319,6 +310,13 @@ extension Store {
             throw ThreeError.invalid("Review the saved reflection before carrying or dismissing this task.")
         }
         return (task, plan)
+    }
+
+    /// Reopened work is undecided again, so Carry-over can offer it. An accepted decision stays: its source is
+    /// carried and can't reopen.
+    func clearDismissal(_ taskId: String, _ db: Database) throws {
+        try db.execute(sql: "DELETE FROM carryDecision WHERE sourceTaskId = ? AND decision = ?",
+                       arguments: [taskId, CarryDisposition.dismissed])
     }
 
     @discardableResult

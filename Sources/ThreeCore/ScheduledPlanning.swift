@@ -12,16 +12,11 @@ public struct PlanningSettings: Codable, Equatable, Sendable {
     public static let defaultCommand = #"codex exec --ignore-user-config --ephemeral --skip-git-repo-check --sandbox read-only --cd "$THREE_PLANNING_DIRECTORY" --config "$THREE_CODEX_MCP_CONFIG" "$THREE_PLANNING_PROMPT""#
 
     public func isDue(at now: Date, calendar: Calendar = .current) -> Bool {
-        let parts = localTime.split(separator: ":").compactMap { Int($0) }
-        guard parts.count == 2 else { return false }
-        let components = calendar.dateComponents([.hour, .minute], from: now)
-        return (components.hour! * 60 + components.minute!) >= parts[0] * 60 + parts[1]
+        ClockTime(dailyTime: localTime)?.isReached(at: now, calendar: calendar) ?? false
     }
 
     func validate() throws {
-        let parts = localTime.split(separator: ":", omittingEmptySubsequences: false)
-        guard parts.count == 2, parts.allSatisfy({ $0.count == 2 && $0.allSatisfy { $0.isASCII && $0.isNumber } }),
-              let hour = Int(parts[0]), let minute = Int(parts[1]), (0...23).contains(hour), (0...59).contains(minute) else {
+        guard ClockTime(dailyTime: localTime) != nil else {
             throw ThreeError.invalid("Planning time must use local HH:mm, from 00:00 through 23:59.")
         }
         guard !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, command.utf8.count <= 16_384,
@@ -94,18 +89,11 @@ extension Store {
     }
 
     private func planningSettings(_ db: Database) throws -> PlanningSettings {
-        guard let json = try String.fetchOne(db, sql: "SELECT value FROM preference WHERE key = 'planning'") else { return PlanningSettings() }
-        let settings = try JSONDecoder().decode(PlanningSettings.self, from: Data(json.utf8))
-        try settings.validate()
-        return settings
+        try stored(PlanningSettings.self, db)
     }
 
     public func setPlanningSettings(_ settings: PlanningSettings) throws {
-        try settings.validate()
-        let json = String(decoding: try JSONEncoder().encode(settings), as: UTF8.self)
-        try write { db in
-            try db.execute(sql: "INSERT INTO preference(key,value) VALUES('planning',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", arguments: [json])
-        }
+        try save(settings)
     }
 
     public func latestPlanningRun() throws -> PlanningRun? {
@@ -124,7 +112,7 @@ extension Store {
     public func claimPlanningRun(trigger: PlanningTrigger, now: Date = Date(), calendar: Calendar = .current,
                                  timeout: TimeInterval = 600) throws -> PlanningRun? {
         guard timeout > 0, timeout <= 600 else { throw ThreeError.invalid("Planning timeout must be above zero and at most ten minutes.") }
-        let run = try db.write { db -> PlanningRun? in
+        return try write(signalIf: { $0 != nil }) { db -> PlanningRun? in
             let settings = try planningSettings(db)
             if trigger == .scheduled && (!settings.enabled || !settings.isDue(at: now, calendar: calendar)) { return nil }
             if try PlanningRun.filter(Column("status") == PlanningRunStatus.running).fetchCount(db) > 0 {
@@ -138,7 +126,7 @@ extension Store {
                 throw ThreeError.invalid("This day already has a completed planning attempt. Existing work is preserved.")
             }
             // A timer may end later today. Leave admission open until it does.
-            if try Session.filter(Column("endedAt") == nil).fetchCount(db) > 0 {
+            if try runningSession(db) != nil {
                 if trigger == .test { throw ThreeError.invalid("Stop the timer before testing planning.") }
                 return nil
             }
@@ -151,8 +139,6 @@ extension Store {
             try run.insert(db)
             return run
         }
-        if run != nil { ChangeSignal.post(databasePath: db.path) }
-        return run
     }
 
     public func recordPlanningSupervisor(_ id: String, pid: Int32) throws {
@@ -196,7 +182,7 @@ extension Store {
                   try DayPlan.filter(Column("day") == context.day).fetchCount(db) == 0 else {
                 throw ThreeError.invalid("Scheduled planning cannot replace existing work or write a second draft.")
             }
-            guard try Session.filter(Column("endedAt") == nil).fetchCount(db) == 0 else { throw ThreeError.alreadyRunning }
+            guard try runningSession(db) == nil else { throw ThreeError.alreadyRunning }
             let plan = try planRow(context.day, source: .routine, db)
             for task in tasks { _ = try insertTask(task, plan: plan, source: .routine, db) }
             run.draftPlanId = plan.id
@@ -244,7 +230,7 @@ extension Store {
 
     /// Claim before dispatch. Permission denial or a crash cannot cause repeated banners on later ticks.
     public func takePlanningNotice(day: DayKey, now: Date = Date()) throws -> PlanningNotice? {
-        let notice = try db.write { db -> PlanningNotice? in
+        return try write(signalIf: { $0 != nil }) { db -> PlanningNotice? in
             guard try PlanningRun.filter(Column("day") == day && Column("notifiedAt") != nil).fetchCount(db) == 0,
                   var run = try PlanningRun.filter(Column("day") == day).order(Column("rowid").desc).fetchOne(db),
                   run.status != .running, run.status != .skipped else { return nil }
@@ -254,7 +240,5 @@ extension Store {
             try run.update(db)
             return PlanningNotice(day: day, draftReady: plan?.status == .draft)
         }
-        if notice != nil { ChangeSignal.post(databasePath: db.path) }
-        return notice
     }
 }

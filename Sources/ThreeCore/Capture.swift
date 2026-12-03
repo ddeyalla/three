@@ -7,10 +7,7 @@ extension Store {
     // MARK: Preferences
 
     func preferences(_ db: Database) throws -> Preferences {
-        guard let json = try String.fetchOne(db, sql: "SELECT value FROM preference WHERE key = 'timer'") else {
-            return Preferences()
-        }
-        return (try? JSONDecoder().decode(Preferences.self, from: Data(json.utf8))) ?? Preferences()
+        try stored(Preferences.self, db)
     }
 
     public func preferences() throws -> Preferences {
@@ -18,14 +15,21 @@ extension Store {
     }
 
     public func setPreferences(_ p: Preferences) throws {
-        let checks = [(p.sessionMinutes, 5...240), (p.shortBreakMinutes, 1...60), (p.longBreakMinutes, 1...120),
-                      (p.longBreakAfterMinutes, 15...600), (p.defaultBlockMinutes, 5...480)]
-        guard checks.allSatisfy({ $0.1.contains($0.0) }) else { throw ThreeError.invalid("That length is out of range.") }
-        let json = String(decoding: try JSONEncoder().encode(p), as: UTF8.self)
-        try write { db in
-            try db.execute(sql: "INSERT INTO preference(key, value) VALUES('timer', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                           arguments: [json])
-        }
+        try save(p)
+    }
+
+    /// Reads, changes and saves the timer defaults in one transaction, so a concurrent change to another field
+    /// is never overwritten. A change that leaves them as they were writes nothing and signals nothing.
+    /// Returns the defaults as they now stand.
+    @discardableResult
+    public func updatePreferences(_ change: (inout Preferences) throws -> Void) throws -> Preferences {
+        try write(signalIf: \.changed) { db in
+            let old = try preferences(db)
+            var new = old
+            try change(&new)
+            if new != old { try save(new, db) }
+            return (preferences: new, changed: new != old)
+        }.preferences
     }
 
     // MARK: Inbox
@@ -45,11 +49,35 @@ extension Store {
         try write { db in try insertTask(new, plan: nil, source: source, db) }
     }
 
+    /// Quick add, parsed and saved in one transaction against the live categories and timer defaults.
+    /// A day word in `text` wins, "inbox" or "someday" means no day, and otherwise the task goes to
+    /// `defaultDay` (nil is the inbox). `categoryID` overrides any #category; with neither, the first live
+    /// category is used. `today` anchors day words such as "tomorrow".
+    @discardableResult
+    public func capture(_ text: String, defaultDay: DayKey?, categoryID: String? = nil, source: Source,
+                        today: DayKey = .today) throws -> CapturedTask {
+        try write { db in
+            let live = try Category.filter(Column("archived") == false && Column("deletedAt") == nil)
+                .order(Column("position")).fetchAll(db)
+            let quick = QuickAdd.parse(text, categories: live.map(\.name), today: today)
+            // No live category is unreachable through the app or CLI; the empty name fails as an unknown category.
+            let new = try NewTask(title: quick.title, category: categoryID ?? quick.category ?? live.first?.name ?? "",
+                              blockMinutes: quick.minutes ?? preferences(db).defaultBlockMinutes, tags: quick.tags)
+            let day: DayKey? = switch quick.when {
+            case .day(let day)?: day
+            case .inbox?: nil
+            case nil: defaultDay
+            }
+            let task = try insertTask(new, plan: day.map { try planRow($0, source: source, db) }, source: source, db)
+            return CapturedTask(task: task, day: day)
+        }
+    }
+
     /// Plans a task for `day`, or returns it to the inbox when `day` is nil. Planning respects the five-task cap.
     public func schedule(_ id: String, on day: DayKey?) throws {
         try write { db in
             var t = try editableTask(id, db)
-            if try Session.filter(Column("endedAt") == nil && Column("taskId") == id).fetchCount(db) > 0 {
+            if try runningSession(db)?.taskId == id {
                 throw ThreeError.invalid("Finish the running block before moving its task.")
             }
             let plan = try day.map { try planRow($0, source: .app, db) }
@@ -64,7 +92,10 @@ extension Store {
                 t.position = (destination.map(\.position).max() ?? -1) + 1
             }
             if t.status == .carried { throw ThreeError.invalid("That task already moved to another day.") }
-            if t.status == .dropped { t.status = .todo }
+            if t.status == .dropped {
+                t.status = .todo
+                try clearDismissal(id, db)
+            }
             t.updatedAt = Date()
             try t.update(db)
         }
@@ -97,15 +128,26 @@ extension Store {
     }
 
     public func setStep(_ id: String, done: Bool? = nil, title: String? = nil) throws {
-        try write { db in
-            guard var step = try Step.fetchOne(db, key: id) else { throw ThreeError.invalid("No such step.") }
-            _ = try editableTask(step.taskId, db)
+        try editStep(id) { step in
             if let done { step.done = done }
             if let title {
                 let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !clean.isEmpty else { throw ThreeError.invalid("A step needs a title.") }
                 step.title = clean
             }
+        }
+    }
+
+    /// Flips a step between done and not done, reading its current state in the same transaction.
+    public func toggleStep(_ id: String) throws {
+        try editStep(id) { $0.done.toggle() }
+    }
+
+    private func editStep(_ id: String, _ change: (inout Step) throws -> Void) throws {
+        try write { db in
+            guard var step = try Step.fetchOne(db, key: id) else { throw ThreeError.invalid("No such step.") }
+            _ = try editableTask(step.taskId, db)
+            try change(&step)
             step.updatedAt = Date()
             try step.update(db)
         }
@@ -116,6 +158,16 @@ extension Store {
             guard let step = try Step.fetchOne(db, key: id) else { throw ThreeError.invalid("No such step.") }
             _ = try editableTask(step.taskId, db)
             _ = try Step.deleteOne(db, key: id)
+        }
+    }
+
+    // MARK: Tags
+
+    /// Adds every named tag to one task in one transaction: they all land, or none do. New names become tags.
+    public func addTags(_ names: [String], to taskId: String) throws {
+        try write { db in
+            _ = try editableTask(taskId, db)
+            try link(taskId, to: names, db)
         }
     }
 
@@ -159,6 +211,12 @@ extension Store {
             throw ThreeError.invalid("There's already a category called \(name).")
         }
     }
+}
+
+/// What `Store.capture` saved, and the day it went to (nil is the inbox).
+public struct CapturedTask: Sendable {
+    public let task: FocusTask
+    public let day: DayKey?
 }
 
 /// Todoist-style quick add: "Write the PRD #writing @launch 45m tomorrow".
