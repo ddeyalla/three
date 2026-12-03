@@ -321,7 +321,8 @@ extension ClockTime {
 
 extension ChromeSetup {
     /// This copy of Three's own helper and extension, and Chrome's data folder. THREE_CHROME_DATA points that folder
-    /// elsewhere, so QA and tests never touch a real Chrome profile.
+    /// elsewhere, so QA and tests never touch a real Chrome profile. Release builds keep it: native QA runs relabelled
+    /// release bundles with it (docs/verification/bpro-399-final-review.md), and without it they'd use the real Chrome folder.
     static var forThisApp: ChromeSetup {
         let app = Bundle.main.bundleURL
         let chrome = ProcessInfo.processInfo.environment["THREE_CHROME_DATA"].map { URL(fileURLWithPath: $0, isDirectory: true) }
@@ -334,9 +335,21 @@ extension ChromeSetup {
 
     /// True when Chrome would start this copy's helper and the folder Chrome loads holds this build's extension.
     var isCurrent: Bool {
-        guard manifestStatus() == .installed(path: launcher.path),
-              let data = try? Data(contentsOf: extensionFolder.appendingPathComponent("manifest.json")),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
-        return json["version"] as? String == ChromeExtension.version
+        manifestStatus() == .installed(path: launcher.path) && extensionCopyMatches
+    }
+
+    /// Every file of the bundled extension is in the copy, byte for byte, so a stale or edited copy with the same
+    /// version still offers Update Connection. Extra files, such as Finder's .DS_Store, are never loaded and don't count.
+    var extensionCopyMatches: Bool {
+        guard let walk = FileManager.default.enumerator(atPath: bundledExtension.path) else { return false }
+        var files = 0
+        for case let relative as String in walk where walk.fileAttributes?[.type] as? FileAttributeType == .typeRegular {
+            let copy = extensionFolder.appendingPathComponent(relative)
+            guard (try? copy.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == false,
+                  let expected = try? Data(contentsOf: bundledExtension.appendingPathComponent(relative)),
+                  let actual = try? Data(contentsOf: copy), expected == actual else { return false }
+            files += 1
+        }
+        return files > 0
     }
 }

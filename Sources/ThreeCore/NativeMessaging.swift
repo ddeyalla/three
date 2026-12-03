@@ -108,8 +108,14 @@ public struct BrowserState: Equatable, Sendable {
     public let taskColor: String?
     public let until: Date?
     public let strict: Bool
-    /// Domain rules only; app rules mean nothing to a browser.
-    public let rules: [Rule]
+    /// Domain rules only; app rules mean nothing to a browser. Oldest first, trimmed to what one message carries.
+    public private(set) var rules: [Rule] = []
+    /// Site rules in force that Chrome won't get, because a list saved before the 1000-rule cap exceeds Chrome's
+    /// 1 MiB message limit or the extension's rule cap. Zero for any list saved under the current cap.
+    public private(set) var omittedRules = 0
+
+    /// The extension rejects a whole state with more rules than this (`MAX_RULES` in state.js).
+    public static let maxRules = 4000
 
     public init(_ policy: BlockPolicy) {
         active = policy.isActive
@@ -124,25 +130,48 @@ public struct BrowserState: Equatable, Sendable {
         taskColor = policy.focus?.categoryColor
         until = policy.until
         strict = policy.strict
-        rules = policy.blocked.compactMap {
-            guard case .domain(let d) = $0.target else { return nil }
-            return Rule(id: $0.id, domain: d.rawValue, label: d.label)
+        let all = policy.blocked.compactMap { rule -> Rule? in
+            guard case .domain(let d) = rule.target else { return nil }
+            return Rule(id: rule.id, domain: d.rawValue, label: d.label)
         }
+        // Every state must reach Chrome, or blocking stops altogether once the lease lapses. Keep the oldest rules
+        // that fit. Sizes use a 13-digit lease, as long as any millisecond time before the year 2286.
+        func size() -> Int { (try? payload(validUntil: 9_999_999_999_999))?.count ?? Int.max }
+        rules = Array(all.prefix(Self.maxRules))
+        if size() > NativeMessaging.maxOutboundBytes {
+            let fitting = rules
+            rules = []
+            var budget = NativeMessaging.maxOutboundBytes - size()
+            for rule in fitting {
+                // The rule's JSON plus a comma: an array's JSON is its elements' JSON joined by commas.
+                let data = try? JSONSerialization.data(withJSONObject: Self.json(rule), options: [.sortedKeys])
+                guard let data, data.count + 1 <= budget else { break }
+                budget -= data.count + 1
+                rules.append(rule)
+            }
+        }
+        omittedRules = all.count - rules.count
     }
 
     public func frame(validUntil: Date) throws -> Data {
-        func ms(_ d: Date) -> Int64 { Int64((d.timeIntervalSince1970 * 1000).rounded()) }
+        try NativeMessaging.frame(payload(validUntil: Self.ms(validUntil)))
+    }
+
+    private func payload(validUntil: Int64) throws -> Data {
         let object: [String: Any] = [
             "type": "state",
             "protocol": NativeMessaging.protocolVersion,
-            "validUntil": ms(validUntil),
+            "validUntil": validUntil,
             "active": active,
             "reason": reason?.rawValue ?? NSNull(),
             "task": taskTitle.map { ["title": $0, "color": taskColor ?? NSNull()] as [String: Any] } ?? NSNull(),
-            "until": until.map(ms) ?? NSNull(),
+            "until": until.map(Self.ms) ?? NSNull(),
             "strict": strict,
-            "rules": rules.map { ["id": $0.id, "domain": $0.domain, "label": $0.label] },
+            "rules": rules.map(Self.json),
         ]
-        return try NativeMessaging.frame(JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]))
+        return try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
     }
+
+    private static func ms(_ d: Date) -> Int64 { Int64((d.timeIntervalSince1970 * 1000).rounded()) }
+    private static func json(_ rule: Rule) -> [String: String] { ["id": rule.id, "domain": rule.domain, "label": rule.label] }
 }

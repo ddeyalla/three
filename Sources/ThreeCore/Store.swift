@@ -57,7 +57,14 @@ public final class Store: @unchecked Sendable {
 
     /// `upTo` stops at a named migration, so tests can build an old database and migrate it.
     init(url: URL, upTo migration: String?) throws {
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // Owner-only wherever THREE_DB points, not only under ~/Library. Folders that already exist keep their mode,
+        // and SQLite gives the -wal and -shm files the database file's mode.
+        let fm = FileManager.default
+        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
+                               attributes: [.posixPermissions: 0o700])
+        if !fm.fileExists(atPath: url.path) {
+            fm.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        }
         var config = Configuration()
         config.busyMode = .timeout(5)
         db = try DatabasePool(path: url.path, configuration: config)

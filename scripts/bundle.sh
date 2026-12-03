@@ -67,7 +67,20 @@ cat > "$APP/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-codesign --force --sign - "$APP/Contents/Helpers/three-native-host"
-codesign --force --sign - "$APP/Contents/Helpers/three"
-codesign --force --sign - "$APP"
+# Hardened runtime: no injected libraries or DYLD_ variables, no debugger attach. Three needs no entitlements:
+# it links only system libraries, starts helpers as plain processes and sends no Apple events. Debug bundles
+# alone may still be debugged.
+SIGN=(--force --options runtime --sign -)
+if [ "$CONFIG" = debug ]; then
+    ENTITLEMENTS="build/debug.entitlements"
+    cat > "$ENTITLEMENTS" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>com.apple.security.get-task-allow</key><true/></dict></plist>
+EOF
+    SIGN+=(--entitlements "$ENTITLEMENTS")
+fi
+codesign "${SIGN[@]}" "$APP/Contents/Helpers/three-native-host"
+codesign "${SIGN[@]}" "$APP/Contents/Helpers/three"
+codesign "${SIGN[@]}" "$APP"
 echo "Built $APP ($VERSION build $BUILD)"
