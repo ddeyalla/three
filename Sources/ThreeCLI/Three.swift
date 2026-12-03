@@ -353,17 +353,9 @@ struct Capture: ParsableCommand {
 
     func run() throws {
         let s = try store()
-        let quick = QuickAdd.parse(words.joined(separator: " "), categories: try s.categories().filter { !$0.archived }.map(\.name))
-        let prefs = try s.preferences()
-        let fallback = try s.categories().first { !$0.archived }?.name ?? ""
-        let new = NewTask(title: quick.title, category: quick.category ?? fallback,
-                          blockMinutes: quick.minutes ?? prefs.defaultBlockMinutes, tags: quick.tags)
-        switch quick.when {
-        case .day(let day)?:
-            try s.addTask(new, day: day, source: .cli)
+        if let day = try s.capture(words.joined(separator: " "), defaultDay: nil, source: .cli).day {
             printDay(try s.snapshot(for: day))
-        case .inbox?, nil:
-            try s.addToInbox(new, source: .cli)
+        } else {
             printInbox(try s.inbox())
         }
     }

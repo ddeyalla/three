@@ -191,3 +191,44 @@ private func storedPreferenceCount(_ store: Store) throws -> Int {
     #expect(ClockTime(minuteOfDay: 1440) == nil)
     #expect(ClockTime(minuteOfDay: -1) == nil)
 }
+
+// MARK: Quick add
+
+@Test func captureSendsTheTaskWhereTheTextOrTheFieldSays() throws {
+    let store = try consolidationStore()
+    let today = DayKey.today
+    let field = today.adding(days: 3)
+    let named = try store.capture("Write #writ 45m tomorrow", defaultDay: field, source: .app, today: today)
+    #expect(named.day == today.adding(days: 1))
+    #expect(named.task.blockMinutes == 45)
+    #expect(try store.categories().first { $0.id == named.task.categoryId }?.name == "Writing")
+
+    let fielded = try store.capture("Plain", defaultDay: field, source: .app, today: today)
+    #expect(fielded.day == field)
+    #expect(fielded.task.blockMinutes == Preferences().defaultBlockMinutes)
+    #expect(try store.categories().first?.id == fielded.task.categoryId)
+
+    let inboxed = try store.capture("Later inbox", defaultDay: field, source: .app, today: today)
+    #expect(inboxed.day == nil)
+    #expect(inboxed.task.dayPlanId == nil)
+    #expect(try store.inbox().map(\.task.id) == [inboxed.task.id])
+}
+
+@Test func captureTakesTheChosenCategoryAndCurrentDefaults() throws {
+    let store = try consolidationStore()
+    let admin = try #require(try store.categories().first { $0.name == "Admin" })
+    try store.updatePreferences { $0.defaultBlockMinutes = 25 }
+    let task = try store.capture("Expenses #writing @money", defaultDay: nil, categoryID: admin.id, source: .cli).task
+    #expect(task.categoryId == admin.id)
+    #expect(task.blockMinutes == 25)
+    #expect(try store.inbox().first?.tags.map(\.name) == ["money"])
+}
+
+@Test func captureRefusesBadTextWithoutSavingAnything() throws {
+    let store = try consolidationStore()
+    #expect(throws: ThreeError.invalid("A task needs a title.")) { try store.capture("   ", defaultDay: nil, source: .cli) }
+    #expect(throws: ThreeError.invalid("A task needs a title.")) { try store.capture("#coding 30m", defaultDay: nil, source: .cli) }
+    #expect(throws: ThreeError.invalid("Blocks are 5 to 480 minutes.")) { try store.capture("Tiny @new 2m", defaultDay: nil, source: .cli) }
+    #expect(try store.inbox().isEmpty)
+    #expect(try store.tags(includeArchived: true).isEmpty)
+}

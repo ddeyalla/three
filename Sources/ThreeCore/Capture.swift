@@ -49,6 +49,30 @@ extension Store {
         try write { db in try insertTask(new, plan: nil, source: source, db) }
     }
 
+    /// Quick add, parsed and saved in one transaction against the live categories and timer defaults.
+    /// A day word in `text` wins, "inbox" or "someday" means no day, and otherwise the task goes to
+    /// `defaultDay` (nil is the inbox). `categoryID` overrides any #category; with neither, the first live
+    /// category is used. `today` anchors day words such as "tomorrow".
+    @discardableResult
+    public func capture(_ text: String, defaultDay: DayKey?, categoryID: String? = nil, source: Source,
+                        today: DayKey = .today) throws -> CapturedTask {
+        try write { db in
+            let live = try Category.filter(Column("archived") == false && Column("deletedAt") == nil)
+                .order(Column("position")).fetchAll(db)
+            let quick = QuickAdd.parse(text, categories: live.map(\.name), today: today)
+            // No live category is unreachable through the app or CLI; the empty name fails as an unknown category.
+            let new = try NewTask(title: quick.title, category: categoryID ?? quick.category ?? live.first?.name ?? "",
+                              blockMinutes: quick.minutes ?? preferences(db).defaultBlockMinutes, tags: quick.tags)
+            let day: DayKey? = switch quick.when {
+            case .day(let day)?: day
+            case .inbox?: nil
+            case nil: defaultDay
+            }
+            let task = try insertTask(new, plan: day.map { try planRow($0, source: source, db) }, source: source, db)
+            return CapturedTask(task: task, day: day)
+        }
+    }
+
     /// Plans a task for `day`, or returns it to the inbox when `day` is nil. Planning respects the five-task cap.
     public func schedule(_ id: String, on day: DayKey?) throws {
         try write { db in
@@ -187,6 +211,12 @@ extension Store {
             throw ThreeError.invalid("There's already a category called \(name).")
         }
     }
+}
+
+/// What `Store.capture` saved, and the day it went to (nil is the inbox).
+public struct CapturedTask: Sendable {
+    public let task: FocusTask
+    public let day: DayKey?
 }
 
 /// Todoist-style quick add: "Write the PRD #writing @launch 45m tomorrow".
