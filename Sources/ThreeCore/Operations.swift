@@ -558,18 +558,6 @@ extension Store {
         return s
     }
 
-    /// Same as `carry(id, to: .dayAfterPlan)`. Kept for the app's "Push to tomorrow".
-    @discardableResult
-    public func pushToTomorrow(_ id: String, now: Date = Date()) throws -> FocusTask {
-        try carry(id, to: .dayAfterPlan, now: now)
-    }
-
-    /// Same as `carry(id, to: .day(day))`. Kept for the app's Accept.
-    @discardableResult
-    public func carryTask(_ id: String, to day: DayKey, now: Date = Date()) throws -> FocusTask {
-        try carry(id, to: .day(day), now: now)
-    }
-
     /// Accepts unfinished work onto a later day without moving its focus history: the source becomes
     /// `carried` and a copy with its steps and tags joins the destination. Repeating the same carry returns
     /// the same copy. The destination is resolved in the same transaction as the carry.
@@ -695,30 +683,11 @@ extension Store {
     public func finishFocus(outcome: Outcome, rating: FocusRating, note: String?, markTaskDone: Bool,
                             expectedSession: Session? = nil, then ending: FocusEnding = .stop,
                             breakMinutes: Int? = nil, now: Date = Date()) throws {
-        try finishFocus(outcome: outcome, rating: rating, note: note, markTaskDone: markTaskDone,
-                        expectedSession: expectedSession, ending: .success(ending), breakMinutes: breakMinutes, now: now)
-    }
-
-    /// The older shape, kept for the app's reflection panel: a continuation plus an optional break decision that
-    /// must agree with it. A disagreeing pair is refused after the running-session checks, before anything is written.
-    public func finishFocus(outcome: Outcome, rating: FocusRating, note: String?, markTaskDone: Bool,
-                            expectedSession: Session? = nil, continuation: FocusContinuation,
-                            breakDecision: BreakDecision? = nil, breakMinutes: Int? = nil, now: Date = Date()) throws {
-        try finishFocus(outcome: outcome, rating: rating, note: note, markTaskDone: markTaskDone,
-                        expectedSession: expectedSession,
-                        ending: Result { try FocusEnding(continuation, breakDecision: breakDecision) },
-                        breakMinutes: breakMinutes, now: now)
-    }
-
-    private func finishFocus(outcome: Outcome, rating: FocusRating, note: String?, markTaskDone: Bool,
-                             expectedSession: Session?, ending: Result<FocusEnding, any Error>, breakMinutes: Int?,
-                             now: Date) throws {
         try write { db in
             guard var s = try runningSession(db, settlingAt: now), s.kind == .focus else { throw ThreeError.noRunningSession }
             if let expectedSession, !ReflectionPrompt(session: expectedSession, openedAt: now).matches(s) {
                 throw ThreeError.invalid("This focus block changed. Open its reflection again.")
             }
-            let ending = try ending.get()
             try finishFocus(&s, outcome: outcome, rating: rating, note: note, markTaskDone: markTaskDone, now: now, db)
             switch ending {
             case .stop, .stopSkippingBreak: break

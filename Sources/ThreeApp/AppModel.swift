@@ -662,7 +662,7 @@ final class AppModel {
     func schedule(_ row: TaskRow, on day: DayKey?) {
         perform {
             if let day, carryover.contains(where: { $0.id == row.id }) {
-                _ = try store.carryTask(row.id, to: day)
+                _ = try store.carry(row.id, to: .day(day))
             } else {
                 try store.schedule(row.id, on: day)
             }
@@ -680,18 +680,11 @@ final class AppModel {
             error = "Give the task a title, then add #category, a length or a day after it."
             return false
         }
-        guard let fallback = liveCategories.first else { return false }
-        let new = NewTask(title: quick.title, category: categoryID ?? quick.category ?? fallback.name,
-                          blockMinutes: quick.minutes ?? snapshot.preferences.defaultBlockMinutes, tags: quick.tags)
-        let day: DayKey? = switch quick.when {
-        case .day(let d)?: d
-        case .inbox?: nil
-        case nil: defaultDay
+        guard !liveCategories.isEmpty else { return false }
+        let today = snapshot.day
+        return perform {
+            try store.capture(text, defaultDay: defaultDay, categoryID: categoryID, source: .app, today: today)
         }
-        perform {
-            if let day { try store.addTask(new, day: day, source: .app) } else { try store.addToInbox(new, source: .app) }
-        }
-        return error == nil
     }
 }
 

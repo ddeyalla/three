@@ -14,10 +14,6 @@ extension Store {
         try db.read { try preferences($0) }
     }
 
-    public func setPreferences(_ p: Preferences) throws {
-        try save(p)
-    }
-
     /// Reads, changes and saves the timer defaults in one transaction, so a concurrent change to another field
     /// is never overwritten. A change that leaves them as they were writes nothing and signals nothing.
     /// Returns the defaults as they now stand.

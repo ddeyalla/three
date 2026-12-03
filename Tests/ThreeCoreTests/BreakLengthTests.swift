@@ -15,7 +15,7 @@ import Testing
         let click = start.addingTimeInterval(101 * 60)
         #expect(try store.suggestedBreakMinutes(now: click) == 15)
         try store.finishFocus(outcome: .progress, rating: .okay, note: nil, markTaskDone: false,
-                              continuation: .break, breakMinutes: 5, now: click)
+                              then: .takeBreak, breakMinutes: 5, now: click)
         let rest = try #require(try store.snapshot(for: day, now: click).running)
         #expect(rest.kind == .break && rest.plannedSeconds == 5 * 60)
     }

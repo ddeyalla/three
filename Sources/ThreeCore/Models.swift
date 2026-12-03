@@ -186,12 +186,6 @@ public enum FocusRating: Int, Codable, Sendable, CaseIterable, DatabaseValueConv
     case scattered = 1, okay = 2, focused = 3
 }
 
-public enum FocusContinuation: Sendable {
-    case stop
-    case `break`
-    case task(String)
-}
-
 /// What follows a finished focus block, with the break choice it implies. Only the legal pairs exist, so a break
 /// can't be "taken" without starting one, or "skipped" while one starts.
 public enum FocusEnding: Equatable, Sendable {
@@ -209,18 +203,6 @@ public enum FocusEnding: Equatable, Sendable {
         case .stop: nil
         case .stopSkippingBreak, .startTask: .skipped
         case .takeBreak: .taken
-        }
-    }
-
-    /// The older continuation plus break decision, refusing a pair that disagrees.
-    public init(_ continuation: FocusContinuation, breakDecision: BreakDecision?) throws {
-        switch (continuation, breakDecision) {
-        case (.stop, nil): self = .stop
-        case (.stop, .skipped?): self = .stopSkippingBreak
-        case (.stop, .taken?): throw ThreeError.invalid("Start a break to record it as taken.")
-        case (.break, nil), (.break, .taken?): self = .takeBreak
-        case (.task(let id), nil), (.task(let id), .skipped?): self = .startTask(id)
-        case (.break, .skipped?), (.task, .taken?): throw ThreeError.invalid("The break decision does not match the continuation.")
         }
     }
 }

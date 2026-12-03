@@ -18,12 +18,12 @@ private func work(_ title: String) -> NewTask {
     let tomorrow = DayKey.today.adding(days: 1)
     let task = try store.addTask(work("Carry me"), source: .app)
     try store.commit()
-    let copy = try store.carryTask(task.id, to: tomorrow)
+    let copy = try store.carry(task.id, to: .day(tomorrow))
     try store.setPlan([work("Agent's pick")], day: tomorrow, source: .mcp, commit: false)
     let day = try store.snapshot(for: tomorrow)
     #expect(day.tasks.map(\.id).contains(copy.id))
     #expect(day.tasks.map(\.task.title) == ["Carry me", "Agent's pick"])
-    #expect(try store.carryTask(task.id, to: tomorrow).id == copy.id)
+    #expect(try store.carry(task.id, to: .day(tomorrow)).id == copy.id)
 }
 
 @Test func replanningKeepsTasksMarkedDoneWithoutATimer() throws {
@@ -40,10 +40,10 @@ private func work(_ title: String) -> NewTask {
     let store = try statusStore()
     let tomorrow = DayKey.today.adding(days: 1)
     let task = try store.addTask(work("Carry me"), source: .app)
-    let copy = try store.carryTask(task.id, to: tomorrow)
+    let copy = try store.carry(task.id, to: .day(tomorrow))
     try store.removeTask(copy.id)
-    #expect(throws: ThreeError.self) { try store.carryTask(task.id, to: tomorrow) }
-    #expect(throws: ThreeError.self) { try store.pushToTomorrow(task.id) }
+    #expect(throws: ThreeError.self) { try store.carry(task.id, to: .day(tomorrow)) }
+    #expect(throws: ThreeError.self) { try store.carry(task.id, to: .dayAfterPlan) }
 }
 
 // MARK: Status changes

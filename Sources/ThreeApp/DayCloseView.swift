@@ -224,7 +224,7 @@ struct DayCloseView: View {
                     .help("Leave this work on its original day without adding it to another plan.")
                     .accessibilityLabel("Dismiss unfinished work \(row.task.title)")
                 Button("Accept today") {
-                    decide { _ = try model.store.carryTask(row.id, to: .today) }
+                    decide { _ = try model.store.carry(row.id, to: .day(.today)) }
                 }
                 .disabled(day >= .today)
                 .help(day >= .today ? "You can accept this work on a later day." : "Copy this work into today's plan.")

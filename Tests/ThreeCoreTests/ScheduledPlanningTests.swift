@@ -76,7 +76,7 @@ struct ScheduledPlanningTests {
         let task = try old.addLegacyTaskFixture(task("Keep legacy work"), source: .app)
         var timer = try old.preferences()
         timer.sessionMinutes = 25
-        try old.setPreferences(timer)
+        try old.updatePreferences { $0 = timer }
         let upgraded = try Store(url: url)
         #expect(try upgraded.snapshot().tasks.map(\.id) == [task.id])
         #expect(try upgraded.preferences().sessionMinutes == 25)

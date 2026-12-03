@@ -190,7 +190,7 @@ struct ReflectionView: View {
                     }
                     .disabled(next.task.blockMinutes <= 5)
                     if next.id != model.running?.taskId {
-                        Button("Push to tomorrow") { model.perform { try model.store.pushToTomorrow(next.id) } }
+                        Button("Push to tomorrow") { model.perform { try model.store.carry(next.id, to: .dayAfterPlan) } }
                     }
                 } label: {
                     Image(systemName: "ellipsis")
@@ -251,22 +251,21 @@ struct ReflectionView: View {
                 .foregroundStyle(.secondary)
                 .help("Keep this block going")
                 Spacer(minLength: Space.sm)
-                Button("Skip break") { finish(then: next.map { .task($0.id) } ?? .stop, breakDecision: .skipped) }
+                Button("Skip break") { finish(then: next.map { .startTask($0.id) } ?? .stopSkippingBreak) }
                     .buttonStyle(.glass)
                     .help(next.map { "Start \($0.task.title) now" } ?? "End this block")
-                Button("Start \(breakMinutes)m break") { finish(then: .break) }
+                Button("Start \(breakMinutes)m break") { finish(then: .takeBreak) }
                     .buttonStyle(.primary(model.accent))
                     .keyboardShortcut(.defaultAction)
             }
         }
     }
 
-    private func finish(then continuation: FocusContinuation, breakDecision: BreakDecision? = nil) {
+    private func finish(then ending: FocusEnding) {
         if model.perform({
             // The minutes on the Start break button, so the break that starts is the one it named.
             try model.store.finishFocus(outcome: outcome, rating: rating, note: note, markTaskDone: outcome == .done,
-                                        expectedSession: presentation.session, continuation: continuation,
-                                        breakDecision: breakDecision, breakMinutes: breakMinutes)
+                                        expectedSession: presentation.session, then: ending, breakMinutes: breakMinutes)
         }) { model.hideReflection() }
     }
 }

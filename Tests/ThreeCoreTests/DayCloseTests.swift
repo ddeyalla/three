@@ -61,7 +61,7 @@ private func closeTask(_ store: Store, day: DayKey = closeDay, title: String = "
         #expect(throws: ThreeError.self) { try reopened.updateTask(task.id, title: "Forbidden") }
         #expect(throws: ThreeError.self) { try reopened.addStep(to: task.id, title: "Forbidden") }
         let today = closeDay.adding(days: 1)
-        let copy = try reopened.carryTask(task.id, to: today, now: closeDue)
+        let copy = try reopened.carry(task.id, to: .day(today), now: closeDue)
         #expect(copy.carriedFromTaskId == task.id)
         #expect(copy.strict && copy.notes == task.notes && copy.linearRef == task.linearRef)
         #expect(copy.categoryId == task.categoryId && copy.createdBy == .mcp && copy.scheduledStart == nil)
@@ -73,9 +73,9 @@ private func closeTask(_ store: Store, day: DayKey = closeDay, title: String = "
         #expect(try reopened.snapshot(for: closeDay).tasks.first?.focusedSeconds == 600)
         #expect(try reopened.snapshot(for: closeDay).tasks.first?.task.status == .carried)
         #expect(try reopened.dayCloseSummary(for: closeDay) == summary)
-        #expect(try reopened.carryTask(task.id, to: today).id == copy.id)
-        #expect(try reopened.pushToTomorrow(task.id).id == copy.id)
-        #expect(throws: ThreeError.self) { try reopened.carryTask(task.id, to: today.adding(days: 1)) }
+        #expect(try reopened.carry(task.id, to: .day(today)).id == copy.id)
+        #expect(try reopened.carry(task.id, to: .dayAfterPlan).id == copy.id)
+        #expect(throws: ThreeError.self) { try reopened.carry(task.id, to: .day(today.adding(days: 1))) }
         #expect(throws: ThreeError.self) { try reopened.dismissCarry(task.id) }
         #expect(try reopened.dayCloseReview(for: closeDay)?.offers.isEmpty == true)
         #expect(try reopened.dayCloseReview(for: closeDay)?.decisions.first?.copyTaskId == copy.id)
@@ -111,7 +111,7 @@ private func closeTask(_ store: Store, day: DayKey = closeDay, title: String = "
         let prompt = ReflectionPrompt(session: paused, openedAt: closeDue)
         #expect(try store.deferReflection(prompt, now: closeDue.addingTimeInterval(120)))
         #expect(try store.closeDay(closeDay, now: closeDue.addingTimeInterval(120)) == .deferred(.reflection))
-        #expect(throws: ThreeError.self) { try store.carryTask(task.id, to: closeDay.adding(days: 1)) }
+        #expect(throws: ThreeError.self) { try store.carry(task.id, to: .day(closeDay.adding(days: 1))) }
         #expect(throws: ThreeError.self) { try store.dismissCarry(task.id) }
         try store.dismissDeferredReflection(session.id, now: closeDue.addingTimeInterval(180))
         guard case .closed(let summary) = try store.closeDay(closeDay, now: closeDue.addingTimeInterval(180)) else {
@@ -152,7 +152,7 @@ private func closeTask(_ store: Store, day: DayKey = closeDay, title: String = "
         #expect(try reopened.dayCloseSummary(for: closeDay) == summary)
         #expect(try reopened.carryover(before: closeDay.adding(days: 1)).isEmpty)
         #expect(try reopened.snapshot(for: closeDay.adding(days: 1)).plan == nil)
-        #expect(throws: ThreeError.self) { try reopened.carryTask(task.id, to: closeDay.adding(days: 1)) }
+        #expect(throws: ThreeError.self) { try reopened.carry(task.id, to: .day(closeDay.adding(days: 1))) }
         #expect(try reopened.dayCloseReview(for: closeDay)?.decisions == [first])
     }
 
@@ -164,7 +164,7 @@ private func closeTask(_ store: Store, day: DayKey = closeDay, title: String = "
         try store.closeDay(closeDay, now: closeDue)
         let ids = try await withThrowingTaskGroup(of: String.self) { group in
             for writer in [store, peer] {
-                group.addTask { try writer.carryTask(task.id, to: closeDay.adding(days: 1)).id }
+                group.addTask { try writer.carry(task.id, to: .day(closeDay.adding(days: 1))).id }
             }
             var result: [String] = []
             for try await id in group { result.append(id) }
@@ -183,7 +183,7 @@ private func closeTask(_ store: Store, day: DayKey = closeDay, title: String = "
         try store.db.write { db in
             try db.execute(sql: "CREATE TRIGGER reject_carry BEFORE UPDATE OF status ON task WHEN NEW.status = 'carried' BEGIN SELECT RAISE(ABORT, 'simulated interrupted acceptance'); END")
         }
-        #expect(throws: DatabaseError.self) { try store.carryTask(task.id, to: closeDay.adding(days: 1)) }
+        #expect(throws: DatabaseError.self) { try store.carry(task.id, to: .day(closeDay.adding(days: 1))) }
         #expect(try store.carryDecision(for: task.id) == nil)
         #expect(try store.snapshot(for: closeDay).tasks.first?.task.status == .todo)
         #expect(try store.snapshot(for: closeDay.adding(days: 1)).plan == nil)
@@ -191,7 +191,7 @@ private func closeTask(_ store: Store, day: DayKey = closeDay, title: String = "
         #expect(try store.db.read { try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM step") } == 1)
         #expect(try store.db.read { try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM taskTag") } == 1)
         try store.db.write { try $0.execute(sql: "DROP TRIGGER reject_carry") }
-        try store.carryTask(task.id, to: closeDay.adding(days: 1))
+        try store.carry(task.id, to: .day(closeDay.adding(days: 1)))
         #expect(try store.snapshot(for: closeDay.adding(days: 1)).tasks.count == 1)
     }
 
@@ -202,11 +202,11 @@ private func closeTask(_ store: Store, day: DayKey = closeDay, title: String = "
         try store.closeDay(closeDay, now: closeDue)
         let destination = closeDay.adding(days: 1)
         for index in 0..<5 { try closeTask(store, day: destination, title: "Full \(index)") }
-        #expect(throws: ThreeError.tooManyTasks) { try store.carryTask(task.id, to: destination) }
+        #expect(throws: ThreeError.tooManyTasks) { try store.carry(task.id, to: .day(destination)) }
         #expect(try store.carryDecision(for: task.id) == nil)
         try store.commit(day: destination)
         try store.closeDay(destination, now: closeDue.addingTimeInterval(86400))
-        #expect(throws: ThreeError.self) { try store.carryTask(task.id, to: destination) }
+        #expect(throws: ThreeError.self) { try store.carry(task.id, to: .day(destination)) }
         #expect(try store.snapshot(for: closeDay).tasks.first?.task.status == .todo)
     }
 
@@ -326,7 +326,7 @@ private func closeTask(_ store: Store, day: DayKey = closeDay, title: String = "
         #expect(try store.dayCloseSettings().closeMinute == 1320)
         var timer = Preferences()
         timer.sessionMinutes = 25
-        try store.setPreferences(timer)
+        try store.updatePreferences { $0 = timer }
         var settings = DayCloseSettings()
         settings.closeMinute = 20 * 60 + 30
         try store.setDayCloseSettings(settings)
@@ -375,7 +375,7 @@ private func closeTask(_ store: Store, day: DayKey = closeDay, title: String = "
         #expect(summary.focusSessions.first?.focusRating == nil)
         #expect(summary.focusedSeconds == 600)
         #expect(summary.tasks.first?.carriedFromTaskId == nil)
-        let copy = try store.carryTask("old-task", to: closeDay.adding(days: 1))
+        let copy = try store.carry("old-task", to: .day(closeDay.adding(days: 1)))
         #expect(copy.carriedFromTaskId == "old-task")
         #expect(try store.snapshot(for: closeDay).sessions.map(\.id) == ["old-session"])
         #expect(try store.db.read { try Row.fetchAll($0, sql: "PRAGMA foreign_key_check") }.isEmpty)
@@ -388,7 +388,7 @@ private func closeTask(_ store: Store, day: DayKey = closeDay, title: String = "
         try store.db.write { try $0.execute(sql: "UPDATE dayPlan SET status = 'closed' WHERE id = ?", arguments: [task.dayPlanId]) }
         #expect(try store.dayCloseStatus(for: closeDay, now: closeDue) == .notEligible(.legacyClosed))
         #expect(try store.dayCloseSummary(for: closeDay) == nil)
-        try store.carryTask(task.id, to: closeDay.adding(days: 1))
+        try store.carry(task.id, to: .day(closeDay.adding(days: 1)))
         #expect(try store.dayCloseSummary(for: closeDay) == nil)
         #expect(try store.snapshot(for: closeDay).tasks.first?.task.status == .carried)
     }
@@ -415,7 +415,7 @@ private func closeTask(_ store: Store, day: DayKey = closeDay, title: String = "
         try store.commit(day: closeDay)
         try store.closeDay(closeDay, now: closeDue)
         let results = await withTaskGroup(of: Bool.self) { group in
-            group.addTask { (try? store.carryTask(task.id, to: closeDay.adding(days: 1))) != nil }
+            group.addTask { (try? store.carry(task.id, to: .day(closeDay.adding(days: 1)))) != nil }
             group.addTask { (try? peer.dismissCarry(task.id)) != nil }
             var results: [Bool] = []
             for await result in group { results.append(result) }
@@ -443,22 +443,13 @@ private func closeTask(_ store: Store, day: DayKey = closeDay, title: String = "
         }
     }
 
-    @Test func explicitBreakDecisionsMatchActualContinuationAndRollBackOnConflict() throws {
+    @Test func takingTheBreakRecordsItAsTaken() throws {
         let store = try closeStore()
         let task = try closeTask(store)
         let start = closeDay.startDate.addingTimeInterval(3600)
-        let running = try store.startFocus(taskId: task.id, now: start)
-        #expect(throws: ThreeError.self) {
-            try store.finishFocus(outcome: .progress, rating: .okay, note: nil, markTaskDone: false,
-                                  continuation: .break, breakDecision: .skipped, now: start.addingTimeInterval(60))
-        }
-        #expect(try store.snapshot(for: closeDay).running == running)
-        #expect(throws: ThreeError.self) {
-            try store.finishFocus(outcome: .progress, rating: .okay, note: nil, markTaskDone: false,
-                                  continuation: .stop, breakDecision: .taken, now: start.addingTimeInterval(60))
-        }
+        try store.startFocus(taskId: task.id, now: start)
         try store.finishFocus(outcome: .progress, rating: .okay, note: nil, markTaskDone: false,
-                              continuation: .break, now: start.addingTimeInterval(60))
+                              then: .takeBreak, now: start.addingTimeInterval(60))
         try store.stop(now: start.addingTimeInterval(120))
         try store.closeDay(closeDay, now: closeDue)
         #expect(try store.dayCloseSummary(for: closeDay)?.skippedBreakCount == 0)
@@ -475,7 +466,7 @@ private func closeTask(_ store: Store, day: DayKey = closeDay, title: String = "
             try db.execute(sql: "UPDATE category SET deletedAt = ? WHERE id = ?", arguments: [closeDue, task.categoryId])
             try db.execute(sql: "UPDATE tag SET archived = 1 WHERE id = ?", arguments: [originalTag.id])
         }
-        let copy = try store.carryTask(task.id, to: closeDay.adding(days: 1))
+        let copy = try store.carry(task.id, to: .day(closeDay.adding(days: 1)))
         #expect(copy.categoryId == task.categoryId)
         let row = try #require(try store.snapshot(for: closeDay.adding(days: 1)).tasks.first)
         #expect(row.tags.first?.id == originalTag.id && row.tags.first?.archived == true)
@@ -514,9 +505,9 @@ private func closeTask(_ store: Store, day: DayKey = closeDay, title: String = "
         let store = try closeStore()
         let task = try closeTask(store)
         let destination = closeDay.adding(days: 2)
-        let copy = try store.carryTask(task.id, to: destination)
-        #expect(throws: ThreeError.self) { try store.pushToTomorrow(task.id) }
-        #expect(try store.carryTask(task.id, to: destination).id == copy.id)
+        let copy = try store.carry(task.id, to: .day(destination))
+        #expect(throws: ThreeError.self) { try store.carry(task.id, to: .dayAfterPlan) }
+        #expect(try store.carry(task.id, to: .day(destination)).id == copy.id)
         #expect(try store.snapshot(for: closeDay.adding(days: 1)).plan == nil)
     }
 }

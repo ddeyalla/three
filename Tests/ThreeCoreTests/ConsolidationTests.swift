@@ -80,8 +80,8 @@ private func legacyDraft(_ store: Store, day: DayKey) throws -> FocusTask {
     let day = DayKey.today.adding(days: 1)
     let pushed = try store.addTask(work("Pushed"), day: day, source: .app)
     let accepted = try store.addTask(work("Accepted"), day: day, source: .app)
-    let pushCopy = try store.pushToTomorrow(pushed.id)
-    let acceptCopy = try store.carryTask(accepted.id, to: day.adding(days: 3))
+    let pushCopy = try store.carry(pushed.id, to: .dayAfterPlan)
+    let acceptCopy = try store.carry(accepted.id, to: .day(day.adding(days: 3)))
     #expect(pushCopy.dayPlanId == (try store.snapshot(for: day.adding(days: 1)).plan?.id))
     #expect(acceptCopy.dayPlanId == (try store.snapshot(for: day.adding(days: 3)).plan?.id))
 }
@@ -93,27 +93,6 @@ private func legacyDraft(_ store: Store, day: DayKey) throws -> FocusTask {
     #expect(FocusEnding.stopSkippingBreak.breakDecision == .skipped)
     #expect(FocusEnding.takeBreak.breakDecision == .taken)
     #expect(FocusEnding.startTask("x").breakDecision == .skipped)
-}
-
-@Test func focusEndingsComeOnlyFromLegalPairs() throws {
-    #expect(try FocusEnding(.stop, breakDecision: nil) == .stop)
-    #expect(try FocusEnding(.stop, breakDecision: .skipped) == .stopSkippingBreak)
-    #expect(try FocusEnding(.break, breakDecision: nil) == .takeBreak)
-    #expect(try FocusEnding(.break, breakDecision: .taken) == .takeBreak)
-    #expect(try FocusEnding(.task("x"), breakDecision: nil) == .startTask("x"))
-    #expect(try FocusEnding(.task("x"), breakDecision: .skipped) == .startTask("x"))
-    #expect(throws: ThreeError.invalid("Start a break to record it as taken.")) { try FocusEnding(.stop, breakDecision: .taken) }
-    #expect(throws: ThreeError.invalid("The break decision does not match the continuation.")) {
-        try FocusEnding(.break, breakDecision: .skipped)
-    }
-}
-
-@Test func anIllegalPairStillReportsAMissingTimerFirst() throws {
-    let store = try consolidationStore()
-    #expect(throws: ThreeError.noRunningSession) {
-        try store.finishFocus(outcome: .progress, rating: .okay, note: nil, markTaskDone: false,
-                              continuation: .stop, breakDecision: .taken)
-    }
 }
 
 // MARK: Edits that read and write in one transaction
@@ -174,7 +153,7 @@ private func storedPreferenceCount(_ store: Store) throws -> Int {
     #expect(throws: (any Error).self) { try store.planningSettings() }
     #expect(throws: (any Error).self) { try store.dayCloseSettings() }
     // Saving replaces the unreadable value under the same key.
-    try store.setPreferences(Preferences())
+    try store.updatePreferences { $0 = Preferences() }
     try store.setPlanningSettings(PlanningSettings())
     try store.setDayCloseSettings(DayCloseSettings())
     #expect(try store.planningSettings() == PlanningSettings())

@@ -159,7 +159,7 @@ func historyReportRetainsCivilDatesWhenTheTimeZoneMovesMidnight(zone: String, fi
     let start = historyDate("2026-11-02T09:00:00Z")
     try store.startFocus(taskId: task.id, now: start)
     try store.stop(now: start.addingTimeInterval(600))
-    let copy = try store.carryTask(task.id, to: last)
+    let copy = try store.carry(task.id, to: .day(last))
     let dropped = try store.addTask(historyTask("Dropped"), day: last, source: .app)
     try store.setTaskStatus(dropped.id, .dropped)
     try store.startFocus(taskId: copy.id, now: start.addingTimeInterval(86400))

@@ -146,7 +146,7 @@ struct ScheduledPlanningAppTests {
         let store = try store()
         var timer = try store.preferences()
         timer.sessionMinutes = 25
-        try store.setPreferences(timer)
+        try store.updatePreferences { $0 = timer }
         let planning = try PlanningController(store: store, helper: try helper(), deliverNotice: { _ in })
         var settings = planning.settings
         settings.localTime = "14:45"

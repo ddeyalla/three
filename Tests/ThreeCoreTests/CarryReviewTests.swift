@@ -24,7 +24,7 @@ private func carryWork(_ title: String) -> NewTask {
                           now: start.addingTimeInterval(600))
     let before = try #require(try store.snapshot(for: oldDay).tasks.first)
     #expect(try store.carryover(before: .today).map(\.id) == [original.id])
-    let copy = try store.carryTask(original.id, to: .today)
+    let copy = try store.carry(original.id, to: .day(.today))
     let accepted = try #require(try store.snapshot().tasks.first)
     #expect(accepted.id == copy.id)
     #expect(copy.id != original.id)
@@ -43,7 +43,7 @@ private func carryWork(_ title: String) -> NewTask {
     #expect(try store.snapshot(for: oldDay).tasks.first?.task.status == .carried)
     #expect(try store.snapshot().plan?.status == .draft)
     #expect(try store.carryover(before: .today).isEmpty)
-    #expect(try store.carryTask(original.id, to: .today).id == copy.id)
+    #expect(try store.carry(original.id, to: .day(.today)).id == copy.id)
     #expect(try store.snapshot().tasks.count == 1)
 }
 
@@ -54,23 +54,23 @@ private func carryWork(_ title: String) -> NewTask {
     for index in 0..<5 { try store.addTask(carryWork("Today \(index)"), source: .app) }
     let before = try store.snapshot(for: oldDay)
     let today = try store.snapshot()
-    #expect(throws: ThreeError.tooManyTasks) { try store.carryTask(task.id, to: .today) }
+    #expect(throws: ThreeError.tooManyTasks) { try store.carry(task.id, to: .day(.today)) }
     #expect(try store.snapshot().tasks == today.tasks)
     #expect(try store.snapshot(for: oldDay).tasks == before.tasks)
     for day in [oldDay, oldDay.adding(days: -1)] {
-        #expect(throws: ThreeError.self) { try store.carryTask(task.id, to: day) }
+        #expect(throws: ThreeError.self) { try store.carry(task.id, to: .day(day)) }
     }
     let start = oldDay.startDate.addingTimeInterval(3600)
     try store.startFocus(taskId: task.id, now: start)
     let freeDay = DayKey.today.adding(days: 1)
-    #expect(throws: ThreeError.self) { try store.carryTask(task.id, to: freeDay) }
+    #expect(throws: ThreeError.self) { try store.carry(task.id, to: .day(freeDay)) }
     #expect(try store.snapshot(for: freeDay).plan == nil)
     #expect(try store.snapshot().running?.taskId == task.id)
     try store.stop(now: start.addingTimeInterval(60))
     try store.db.write { try $0.execute(sql: "UPDATE dayPlan SET status = 'closed' WHERE day = ?", arguments: [DayKey.today]) }
-    #expect(throws: ThreeError.self) { try store.carryTask(task.id, to: .today) }
+    #expect(throws: ThreeError.self) { try store.carry(task.id, to: .day(.today)) }
     try store.db.write { try $0.execute(sql: "UPDATE dayPlan SET status = 'closed' WHERE day = ?", arguments: [oldDay]) }
-    let copy = try store.carryTask(task.id, to: freeDay)
+    let copy = try store.carry(task.id, to: .day(freeDay))
     #expect(try store.snapshot(for: freeDay).tasks.map(\.id) == [copy.id])
     #expect(copy.carriedFromTaskId == task.id)
     #expect(try store.snapshot(for: oldDay).tasks.first?.task.status == .carried)
@@ -100,7 +100,7 @@ private func carryWork(_ title: String) -> NewTask {
     for index in 0..<4 { try store.addTask(carryWork("Today \(index)"), source: .app) }
     let outcomes = await withTaskGroup(of: Bool.self) { group in
         for (writer, id) in [(store, first.id), (peer, second.id)] {
-            group.addTask { (try? writer.carryTask(id, to: .today)) != nil }
+            group.addTask { (try? writer.carry(id, to: .day(.today))) != nil }
         }
         var results: [Bool] = []
         for await result in group { results.append(result) }

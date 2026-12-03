@@ -73,7 +73,7 @@ private func proposed(_ title: String) -> NewTask {
 @Test func carriedTaskCannotBeReopened() throws {
     let store = try planningStore()
     let task = try store.addTask(proposed("Carry"), source: .app)
-    try store.pushToTomorrow(task.id)
+    try store.carry(task.id, to: .dayAfterPlan)
     #expect(throws: ThreeError.self) { try store.setTaskStatus(task.id, .todo) }
     #expect(try store.snapshot().tasks.first?.task.status == .carried)
     #expect(try store.snapshot(for: DayKey.today.adding(days: 1)).tasks.count == 1)
@@ -94,7 +94,7 @@ private func proposed(_ title: String) -> NewTask {
     let original = try store.addTask(proposed("Carry after work"), source: .app)
     try store.startFocus(taskId: original.id)
     try store.stop()
-    let copy = try store.pushToTomorrow(original.id)
+    let copy = try store.carry(original.id, to: .dayAfterPlan)
     #expect(throws: ThreeError.self) { try store.removeTask(original.id) }
     #expect(throws: ThreeError.self) { try store.setTaskStatus(original.id, .todo) }
     #expect(try store.snapshot().tasks.first?.task.status == .carried)
@@ -105,7 +105,7 @@ private func proposed(_ title: String) -> NewTask {
     let store = try planningStore()
     let task = try store.addTask(proposed("Protected work"), source: .app)
     let step = try store.addStep(to: task.id, title: "Keep this step")
-    try store.addTag("keep", to: task.id)
+    try store.addTags(["keep"], to: task.id)
     let before = try store.snapshot().tasks[0]
     for state in ["closed", "deleted", "deleted-plan"] {
         try store.db.write { db in
@@ -123,7 +123,7 @@ private func proposed(_ title: String) -> NewTask {
         #expect(throws: ThreeError.self) { try store.setStep(step.id, done: true) }
         #expect(throws: ThreeError.self) { try store.setStep(step.id, title: "Changed") }
         #expect(throws: ThreeError.self) { try store.removeStep(step.id) }
-        #expect(throws: ThreeError.self) { try store.addTag("new", to: task.id) }
+        #expect(throws: ThreeError.self) { try store.addTags(["new"], to: task.id) }
         #expect(throws: ThreeError.self) { try store.removeTag(before.tags[0].id, from: task.id) }
         #expect(throws: ThreeError.self) { try store.addTags(["replaced", "another"], to: task.id) }
         #expect(try store.db.read { try Step.fetchAll($0) } == before.steps)

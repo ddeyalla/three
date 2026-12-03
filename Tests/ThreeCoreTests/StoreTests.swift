@@ -148,7 +148,7 @@ private func task(_ title: String, _ minutes: Int = 60, _ category: String = "Co
     let store = try freshStore()
     try store.addTask(task("Later", 30, "Writing"), source: .app)
     let id = try store.snapshot().tasks[0].id
-    try store.pushToTomorrow(id)
+    try store.carry(id, to: .dayAfterPlan)
     #expect(try store.snapshot().tasks[0].task.status == .carried)
     let tomorrow = try store.snapshot(for: DayKey.today.adding(days: 1))
     #expect(tomorrow.tasks.map(\.task.title) == ["Later"])

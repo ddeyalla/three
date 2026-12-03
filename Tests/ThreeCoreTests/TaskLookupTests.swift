@@ -121,7 +121,7 @@ private let today = DayKey("2026-11-03")!
     let dropped = try store.addTask(work("Dropped"), day: day, source: .cli)
     try store.setTaskStatus(dropped.id, .dropped)
     let carried = try store.addTask(work("Carried"), day: day, source: .cli)
-    let copy = try store.carryTask(carried.id, to: .today)
+    let copy = try store.carry(carried.id, to: .day(.today))
     #expect(throws: ThreeError.invalid("\"Dropped\" was dropped. Schedule it on a day to reopen it first.")) {
         try store.resolveTask(dropped.id, requireOpen: true)
     }

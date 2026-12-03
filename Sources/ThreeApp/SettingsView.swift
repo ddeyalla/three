@@ -85,9 +85,7 @@ private struct TimerSettings: View {
             HStack(spacing: 8) {
                 Text("\(value) min").monospacedDigit()
                 Stepper(title, value: Binding(get: { value }, set: { new in
-                    var p = model.snapshot.preferences
-                    set(&p, new)
-                    model.perform { try model.store.setPreferences(p) }
+                    model.perform { try model.store.updatePreferences { set(&$0, new) } }
                 }), in: range, step: step)
                 .labelsHidden()
             }

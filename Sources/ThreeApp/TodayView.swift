@@ -519,7 +519,7 @@ private struct CarryoverReview: View {
                         .fixedSize()
                         .disabled(model.running?.taskId == row.id)
                         .help("Add a copy of \(row.task.title) to a later day")
-                        Button("Accept today") { model.perform { try model.store.carryTask(row.id, to: model.snapshot.day) } }
+                        Button("Accept today") { model.perform { try model.store.carry(row.id, to: .day(model.snapshot.day)) } }
                             .disabled(model.snapshot.activeTaskCount >= Rules.maxTasks || model.running?.taskId == row.id)
                     }
                     .font(Typo.body)

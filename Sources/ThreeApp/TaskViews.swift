@@ -378,7 +378,7 @@ struct StepList: View {
         VStack(alignment: .leading, spacing: Space.xs + 2) {
             ForEach(row.steps) { step in
                 Button {
-                    model.perform { try model.store.setStep(step.id, done: !step.done) }
+                    model.perform { try model.store.toggleStep(step.id) }
                 } label: {
                     HStack(spacing: Space.sm) {
                         Image(systemName: step.done ? "checkmark.square.fill" : "square")
@@ -469,7 +469,7 @@ struct TagAdder: View {
     private func add() {
         let names = draft.split(whereSeparator: { $0 == "," || $0 == " " }).map(String.init)
         guard !names.isEmpty else { adding = false; return }
-        model.perform { for name in names { try model.store.addTag(name, to: row.id) } }
+        model.perform { try model.store.addTags(names, to: row.id) }
         if model.error == nil { draft = ""; adding = false }
     }
 }
@@ -643,7 +643,7 @@ struct TaskMenuItems: View {
                 ForEach(Array(Set(model.liveTags + row.tags)).sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }) { tag in
                     let on = row.tags.contains { $0.id == tag.id }
                     Toggle("@\(tag.name)", isOn: Binding(get: { on }, set: { add in
-                        model.perform { add ? try model.store.addTag(tag.name, to: row.id) : try model.store.removeTag(tag.id, from: row.id) }
+                        model.perform { add ? try model.store.addTags([tag.name], to: row.id) : try model.store.removeTag(tag.id, from: row.id) }
                     }))
                 }
             }

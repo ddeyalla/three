@@ -45,7 +45,7 @@ private func work(_ title: String) -> NewTask {
     try store.setPlan([work("Gone too")], day: later, source: .mcp, commit: false)
     try store.db.write { try $0.execute(sql: "UPDATE dayPlan SET deletedAt = ? WHERE day = ?", arguments: [Date(), later]) }
     let source = try #require(try store.snapshot(for: day).tasks.first)
-    let copy = try store.carryTask(source.id, to: later)
+    let copy = try store.carry(source.id, to: .day(later))
     #expect(try store.snapshot(for: later).tasks.map(\.id) == [copy.id])
 }
 
@@ -75,7 +75,7 @@ private func work(_ title: String) -> NewTask {
     #expect(try store.carryDecision(for: toInbox.id) == nil)
     // Back in Carry-over, it can be accepted again.
     #expect(try store.carryover(before: .today).map(\.id) == [sameDay.id])
-    let copy = try store.carryTask(sameDay.id, to: .today)
+    let copy = try store.carry(sameDay.id, to: .day(.today))
     #expect(try store.carryDecision(for: sameDay.id)?.copyTaskId == copy.id)
 }
 
@@ -86,7 +86,7 @@ private func work(_ title: String) -> NewTask {
     try store.dismissCarry(task.id)
     try store.setTaskStatus(task.id, .todo)
     #expect(try store.carryDecision(for: task.id) == nil)
-    #expect(try store.carryTask(task.id, to: .today).carriedFromTaskId == task.id)
+    #expect(try store.carry(task.id, to: .day(.today)).carriedFromTaskId == task.id)
 }
 
 @Test func droppingDismissedWorkAgainKeepsTheDismissal() throws {
