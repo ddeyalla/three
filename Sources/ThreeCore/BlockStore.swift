@@ -50,8 +50,9 @@ extension Store {
                     BrowserConnection(id: $0["id"], extensionVersion: $0["extensionVersion"], hostAccess: $0["hostAccess"],
                                       connectedAt: $0["connectedAt"], seenAt: $0["seenAt"])
                 }
-            return BlockStatus(policy: try blockPolicy(now: now, calendar: calendar, db), rules: try blockRules(db),
-                               windows: try focusWindows(db),
+            let rules = try blockRules(db), windows = try focusWindows(db)
+            return BlockStatus(policy: try blockPolicy(now: now, calendar: calendar, rules: rules, windows: windows, db),
+                               rules: rules, windows: windows,
                                hitsToday: Dictionary(uniqueKeysWithValues: hits.map { ($0["ruleId"] as String, $0["n"] as Int) }),
                                browsers: browsers)
         }
@@ -62,6 +63,12 @@ extension Store {
     }
 
     func blockPolicy(now: Date, calendar: Calendar, _ db: Database) throws -> BlockPolicy {
+        try blockPolicy(now: now, calendar: calendar, rules: blockRules(db), windows: focusWindows(db), db)
+    }
+
+    /// For a caller that has already read the rules and windows in the same transaction.
+    private func blockPolicy(now: Date, calendar: Calendar, rules: [BlockRule], windows: [FocusWindow],
+                             _ db: Database) throws -> BlockPolicy {
         var running: RunningFocus?
         if let s = try Session.filter(Column("endedAt") == nil).fetchOne(db), s.kind == .focus {
             let task = try s.taskId.flatMap { try FocusTask.fetchOne(db, key: $0) }
@@ -73,7 +80,7 @@ extension Store {
             """, arguments: [now]).map {
                 BlockException(id: $0["id"], ruleId: $0["ruleId"], reason: $0["reason"] ?? "", expiresAt: $0["expiresAt"])
             }
-        return BlockPolicy.evaluate(at: now, calendar: calendar, rules: try blockRules(db), windows: try focusWindows(db),
+        return BlockPolicy.evaluate(at: now, calendar: calendar, rules: rules, windows: windows,
                                     running: running, exceptions: exceptions)
     }
 

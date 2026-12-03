@@ -30,12 +30,12 @@ public struct DeferredReflection: Identifiable, Sendable {
 extension Store {
     public func deferredReflections() throws -> [DeferredReflection] {
         try db.read { db in
-            try Session.filter(Column("reflectionPending") == true && Column("endedAt") != nil)
-                .order(Column("endedAt"), Column("id")).fetchAll(db).map { session in
-                    let task = try session.taskId.flatMap { try FocusTask.fetchOne(db, key: $0) }
-                    let row = try task.flatMap { try rows(for: [$0], db).first }
-                    return DeferredReflection(session: session, task: row)
-                }
+            let sessions = try Session.filter(Column("reflectionPending") == true && Column("endedAt") != nil)
+                .order(Column("endedAt"), Column("id")).fetchAll(db)
+            // One read for every reflection's task, instead of a task read and a row build per reflection.
+            let tasks = try FocusTask.filter(Set(sessions.compactMap(\.taskId)).contains(Column("id"))).fetchAll(db)
+            let rowsById = Dictionary(uniqueKeysWithValues: try rows(for: tasks, db).map { ($0.id, $0) })
+            return sessions.map { DeferredReflection(session: $0, task: $0.taskId.flatMap { rowsById[$0] }) }
         }
     }
 

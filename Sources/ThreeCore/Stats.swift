@@ -232,14 +232,15 @@ extension Store {
             let evidence = StatsEvidence(commitments: commitments, closes: closes,
                                          breakDecisions: Dictionary(uniqueKeysWithValues: breaks.map { ($0.sessionId, $0.decision) }),
                                          tasks: taskRows, tags: tagsByTask)
-            let days = statsDays(history.days, events: events, evidence: evidence, tagId: nil, today: today, doneAt: doneAt, calendar: range.calendar)
-            let metrics = statsMetrics(history.days, events: events, evidence: evidence, tagId: nil)
+            let buckets = StatsEventBuckets(events)
+            let days = statsDays(history.days, events: buckets, evidence: evidence, tagId: nil, today: today, doneAt: doneAt, calendar: range.calendar)
+            let metrics = statsMetrics(history.days, events: buckets, evidence: evidence, tagId: nil)
             let tags = Dictionary(grouping: tagsByTask.values.flatMap { $0 }, by: \.id)
                 .values.compactMap(\.first).sorted { ($0.name, $0.id) < ($1.name, $1.id) }
                 .map { tag in
-                    StatsTag(tag: tag, metrics: statsMetrics(history.days, events: events, evidence: evidence, tagId: tag.id),
-                             days: statsDays(history.days, events: events, evidence: evidence, tagId: tag.id, today: today, doneAt: doneAt, calendar: range.calendar),
-                             weeks: statsWeeks(history.days, events: events, evidence: evidence, tagId: tag.id, today: today))
+                    StatsTag(tag: tag, metrics: statsMetrics(history.days, events: buckets, evidence: evidence, tagId: tag.id),
+                             days: statsDays(history.days, events: buckets, evidence: evidence, tagId: tag.id, today: today, doneAt: doneAt, calendar: range.calendar),
+                             weeks: statsWeeks(history.days, events: buckets, evidence: evidence, tagId: tag.id, today: today))
                 }
             return StatsReport(from: from, through: through, takenAt: now, timeZoneIdentifier: history.timeZoneIdentifier,
                                isPartial: through == today, provenance: StatsProvenance(),
@@ -252,7 +253,7 @@ extension Store {
                                                             missingCompletionTimestampCount: taskRows.values.filter { $0.status == .done && doneAt[$0.id] == nil }.count,
                                                             committedTasksMissingCurrentReferences: commitments.values.flatMap(\.tasks).filter { taskRows[$0.taskId] == nil }.count),
                                metrics: metrics, days: days,
-                               weeks: statsWeeks(history.days, events: events, evidence: evidence, tagId: nil, today: today), tags: tags,
+                               weeks: statsWeeks(history.days, events: buckets, evidence: evidence, tagId: nil, today: today), tags: tags,
                                streak: statsStreak(days, today: today))
         }
     }
@@ -267,6 +268,26 @@ private struct StatsEvent {
     var associated: Bool
     var unresolvedSession: Bool
     var tagIds: Set<String>
+}
+
+/// Events grouped once by report day, and once by tag and day, so each day, week and tag reads only its own events
+/// instead of filtering every event in the range. Within a bucket, events keep their query order.
+private struct StatsEventBuckets {
+    private var byDay: [DayKey: [StatsEvent]] = [:]
+    private var byTag: [String: [DayKey: [StatsEvent]]] = [:]
+
+    init(_ events: [StatsEvent]) {
+        for event in events {
+            byDay[event.day, default: []].append(event)
+            for tagId in event.tagIds { byTag[tagId, default: [:]][event.day, default: []].append(event) }
+        }
+    }
+
+    /// The events on `days` that count for `tagId` (every event when nil).
+    func events(on days: [HistoryDay], tagId: String?) -> [StatsEvent] {
+        let source = tagId.map { byTag[$0] ?? [:] } ?? byDay
+        return days.flatMap { source[$0.day] ?? [] }
+    }
 }
 
 private struct StatsEvidence {
@@ -292,7 +313,7 @@ private func statsQuality(_ sessions: [HistorySession]) -> StatsQuality {
                         focusedShare: StatsRatio(numerator: Double(ratings.filter { $0 == .focused }.count), denominator: Double(ratings.count)))
 }
 
-private func statsMetrics(_ days: [HistoryDay], events: [StatsEvent], evidence: StatsEvidence, tagId: String?) -> StatsMetrics {
+private func statsMetrics(_ days: [HistoryDay], events buckets: StatsEventBuckets, evidence: StatsEvidence, tagId: String?) -> StatsMetrics {
     let sessions = days.flatMap(\.sessions).filter {
         $0.session.kind == .focus && (tagId == nil || $0.tags.contains { $0.id == tagId })
     }
@@ -320,8 +341,8 @@ private func statsMetrics(_ days: [HistoryDay], events: [StatsEvent], evidence: 
     }.reduce(0) { $0 + $1.actualSeconds }
     let plannedSeconds = committedTasks.reduce(0) { $0 + $1.plannedMinutes * 60 }
     let focusSeconds = sessions.reduce(0) { $0 + $1.actualSeconds }
-    let dayIds = Set(days.map(\.day))
-    let includedEvents = events.filter { dayIds.contains($0.day) && (tagId == nil || $0.tagIds.contains(tagId!)) }
+    // Counts only: the result doesn't depend on event order, and a rule's kind and target are the same on every event.
+    let includedEvents = buckets.events(on: days, tagId: tagId)
     let targets = Dictionary(grouping: includedEvents, by: \.ruleId).map { id, events in
         StatsBlockTarget(ruleId: id, kind: events.first?.kind, target: events.first?.target,
                          associatedHits: events.filter { $0.associated && $0.isHit }.count,
@@ -364,7 +385,7 @@ private func statsMetrics(_ days: [HistoryDay], events: [StatsEvent], evidence: 
                         actualToPlanned: StatsRatio(numerator: accuracyFocus, denominator: Double(plannedSeconds)))
 }
 
-private func statsDays(_ days: [HistoryDay], events: [StatsEvent], evidence: StatsEvidence, tagId: String?, today: DayKey,
+private func statsDays(_ days: [HistoryDay], events: StatsEventBuckets, evidence: StatsEvidence, tagId: String?, today: DayKey,
                        doneAt: [String: Date], calendar: Calendar) -> [StatsDay] {
     let metrics = days.map { statsMetrics([$0], events: events, evidence: evidence, tagId: tagId) }
     return days.enumerated().map { index, day in
@@ -383,7 +404,7 @@ private func statsDays(_ days: [HistoryDay], events: [StatsEvent], evidence: Sta
     }
 }
 
-private func statsWeeks(_ days: [HistoryDay], events: [StatsEvent], evidence: StatsEvidence, tagId: String?, today: DayKey) -> [StatsWeek] {
+private func statsWeeks(_ days: [HistoryDay], events: StatsEventBuckets, evidence: StatsEvidence, tagId: String?, today: DayKey) -> [StatsWeek] {
     let grouped = Dictionary(grouping: days, by: { statsWeekStart($0.day) })
     return grouped.keys.sorted().map { first in
         let days = grouped[first]!
