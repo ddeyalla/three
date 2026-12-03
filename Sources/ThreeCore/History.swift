@@ -134,6 +134,17 @@ extension Store {
         }
     }
 
+    /// `historyReport(from:through:now:calendar:)` read off the caller's thread. Cancelling the calling task
+    /// interrupts the read, so a superseded load stops instead of finishing in the background.
+    public func loadHistoryReport(from: DayKey, through: DayKey, now: Date = Date(),
+                                  calendar: Calendar = .current) async throws -> HistoryReport {
+        let range = try HistoryRange(from: from, through: through, calendar: calendar)
+        try await settleExpiredPauseInBackground(now: now)
+        return try await db.read { db in
+            try self.historyReport(from: from, through: through, now: now, range: range, db: db)
+        }
+    }
+
     func historyReport(from: DayKey, through: DayKey, now: Date, range: HistoryRange,
                        db: Database) throws -> HistoryReport {
         let sessions = try Session.filter(Column("startedAt") >= range.start && Column("startedAt") < range.end)

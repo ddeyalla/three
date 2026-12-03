@@ -390,7 +390,40 @@ public final class Store: @unchecked Sendable {
             // logbook.
             try db.execute(sql: "CREATE INDEX task_done_at ON task(doneAt) WHERE status = 'done' AND deletedAt IS NULL")
         }
+        // One counter that moves whenever data changes, so a reader can tell "already loaded this" from a change
+        // signal, which carries no payload. Triggers keep it in the file itself, so every writer bumps it: this
+        // binary, the native host, and an older installed helper that predates it. A browser heartbeat (seenAt
+        // alone) is deliberately silent and doesn't move it. A future migration that rebuilds one of these tables
+        // must recreate its triggers.
+        m.registerMigration("v14-data-revision") { db in
+            try db.execute(sql: "CREATE TABLE dataRevision (id INTEGER PRIMARY KEY CHECK (id = 1), value INTEGER NOT NULL)")
+            try db.execute(sql: "INSERT INTO dataRevision (id, value) VALUES (1, 0)")
+            let bump = "BEGIN UPDATE dataRevision SET value = value + 1 WHERE id = 1; END"
+            for table in Store.revisionTables {
+                for event in ["INSERT", "UPDATE", "DELETE"] {
+                    try db.execute(sql: "CREATE TRIGGER \(table)_revision_\(event.lowercased()) AFTER \(event) ON \(table) \(bump)")
+                }
+            }
+            try db.execute(sql: "CREATE TRIGGER browserClient_revision_insert AFTER INSERT ON browserClient \(bump)")
+            try db.execute(sql: "CREATE TRIGGER browserClient_revision_delete AFTER DELETE ON browserClient \(bump)")
+            try db.execute(sql: """
+                CREATE TRIGGER browserClient_revision_update AFTER UPDATE OF extensionVersion, hostAccess, connectedAt
+                ON browserClient \(bump)
+                """)
+        }
         return m
+    }
+
+    /// Every table whose rows the app shows, except browserClient, whose triggers skip heartbeats.
+    static let revisionTables = [
+        "category", "dayPlan", "task", "session", "step", "preference", "tag", "taskTag", "blockRule", "focusWindow",
+        "blockEvent", "planningRun", "planCommitment", "dayClose", "carryDecision", "breakDecision", "recoveryGap",
+        "recoveryImpact",
+    ]
+
+    /// Moves on every committed data change from any process. Equal values mean nothing changed in between.
+    public func dataRevision() throws -> Int64 {
+        try db.read { try Int64.fetchOne($0, sql: "SELECT value FROM dataRevision WHERE id = 1") ?? 0 }
     }
 
     private static func canonicalizePlanDates(_ db: Database) throws {

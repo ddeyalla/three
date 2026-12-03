@@ -176,9 +176,8 @@ struct DayCloseView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(Space.xl)
         }
-        .task { reload() }
-        .onChange(of: day) { reload() }
-        .onChange(of: model.snapshot.takenAt) { reload() }
+        // Read again when the day shown or the data changes, not on every reload.
+        .task(id: ReviewKey(day: day, revision: model.revision)) { reload() }
     }
 
     private func summary(_ summary: DayCloseSummary) -> some View {
@@ -254,9 +253,14 @@ struct DayCloseView: View {
         }
     }
 
+    private struct ReviewKey: Equatable {
+        let day: DayKey
+        let revision: Int64
+    }
+
+    /// A decision that writes moves the revision, which reads the review again.
     private func decide(_ action: () throws -> Void) {
         actionError = model.perform(action) ? nil : model.error
-        reload()
     }
 
     private func reload() {

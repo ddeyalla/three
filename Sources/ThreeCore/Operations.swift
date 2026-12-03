@@ -480,6 +480,12 @@ extension Store {
         return try db.write { try settleExpiredPause($0, now: now) }
     }
 
+    /// `settleExpiredPause(now:)` for async readers, off the caller's thread.
+    func settleExpiredPauseInBackground(now: Date) async throws {
+        let due = try await db.read { try self.runningSession($0)?.pauseHasExpired(at: now) ?? false }
+        if due { _ = try await db.write { try self.settleExpiredPause($0, now: now) } }
+    }
+
     /// What `stop` does to the task: a block stopped while its task was active leaves it partial.
     private func leaveTaskPartial(_ s: Session, at now: Date, _ db: Database) throws {
         if let taskId = s.taskId, var t = try FocusTask.fetchOne(db, key: taskId), t.status == .active {

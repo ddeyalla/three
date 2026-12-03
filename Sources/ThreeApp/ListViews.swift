@@ -197,18 +197,40 @@ struct DoneList: View {
 /// Every tag with the focus time it has collected, most recently worked first.
 struct TagsList: View {
     @Environment(AppModel.self) private var model
+    /// Read here, off the main thread, only while Tags is shown; nil until the first read lands.
+    @State private var summaries: [TagSummary]?
+
+    private struct ReadKey: Equatable {
+        let revision: Int64
+        let day: DayKey
+    }
 
     var body: some View {
-        PaneList(subtitle: model.tagSummaries.isEmpty ? "Time spent on each thread of work" : "Time spent, all time") {
-            if model.tagSummaries.isEmpty {
-                EmptyNote("Tag a product, project or feature with @name in quick add, like \"Fix signup @onboarding\". Each tag adds up its focus time across days and weeks.")
-            } else {
-                GlassEffectContainer(spacing: Space.sm) {
-                    VStack(spacing: Space.sm) {
-                        ForEach(model.tagSummaries) { TagCard(summary: $0) }
+        PaneList(subtitle: summaries?.isEmpty != false ? "Time spent on each thread of work" : "Time spent, all time") {
+            if let summaries {
+                if summaries.isEmpty {
+                    EmptyNote("Tag a product, project or feature with @name in quick add, like \"Fix signup @onboarding\". Each tag adds up its focus time across days and weeks.")
+                } else {
+                    GlassEffectContainer(spacing: Space.sm) {
+                        VStack(spacing: Space.sm) {
+                            ForEach(summaries) { TagCard(summary: $0) }
+                        }
                     }
                 }
             }
+        }
+        .task(id: ReadKey(revision: model.revision, day: model.snapshot.day)) { await load() }
+    }
+
+    private func load() async {
+        do {
+            // Cancelled with this task when the key changes, which interrupts the read.
+            let read = try await model.store.loadTagSummaries()
+            guard !Task.isCancelled else { return }
+            summaries = read
+        } catch {
+            guard !Task.isCancelled else { return }
+            model.error = error.localizedDescription
         }
     }
 }

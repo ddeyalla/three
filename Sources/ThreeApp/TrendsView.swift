@@ -16,8 +16,10 @@ struct TrendsView: View {
         case failed(String)
     }
 
+    /// Changes only when data changes, the day turns or Try Again is pressed; not on every reload.
     private struct ReadKey: Equatable {
-        var revision: Date
+        var revision: Int64
+        var day: DayKey
         var refresh: Int
     }
 
@@ -39,7 +41,7 @@ struct TrendsView: View {
             }
         }
         .font(Typo.body)
-        .task(id: ReadKey(revision: model.snapshot.takenAt, refresh: refresh)) { await load() }
+        .task(id: ReadKey(revision: model.revision, day: model.snapshot.day, refresh: refresh)) { await load() }
     }
 
     private func content(_ report: StatsReport) -> some View {
@@ -124,7 +126,8 @@ struct TrendsView: View {
         // Refresh in place once something is shown; the spinner is for the first read only.
         if case .loaded = state {} else { state = .loading }
         do {
-            let report = try await Task.detached(priority: .userInitiated) { try store.stats(calendar: calendar) }.value
+            // Cancelled with this task when the key changes, which interrupts the read.
+            let report = try await store.loadStats(calendar: calendar)
             guard !Task.isCancelled else { return }
             if !report.tags.contains(where: { $0.id == tagId }) { tagId = "" }
             state = .loaded(report)

@@ -15,6 +15,9 @@ final class AppModel {
     let recovery: SleepRecoveryController
     let setup = NativeSetup()
     private(set) var snapshot: DaySnapshot
+    /// The database's data revision as of the last reload. It changes only when data changes, so the Review
+    /// sheet and Tags key their reads on it rather than on every reload.
+    private(set) var revision: Int64 = 0
     private(set) var now = Date()
     var error: String?
     private(set) var notificationError: String?
@@ -26,7 +29,8 @@ final class AppModel {
     private(set) var carryover: [TaskRow] = []
     private(set) var upcoming: [DaySnapshot] = []
     private(set) var logbook: [LoggedDay] = []
-    private(set) var tagSummaries: [TagSummary] = []
+    /// Tag names for the task menus. The Tags list reads the time per tag itself, off the main thread.
+    private(set) var liveTags: [Tag] = []
     private(set) var deferredReflections: [DeferredReflection] = []
     private(set) var dayCloses: [DayCloseSummary] = []
     /// The day shown in the Review sheet's Day section. Setting a day opens the sheet there;
@@ -62,9 +66,6 @@ final class AppModel {
     /// The session whose pending request was last removed because it must not be scheduled, so a long pause
     /// doesn't remove it again every second.
     @ObservationIgnored private var withdrawnSessionID: String?
-    /// When the running session's pause reaches its limit and ends (PRODUCT §6). The tick compares the clock with
-    /// this in memory and reloads once when it passes; the reload's read persists the stop. Nil when nothing is paused.
-    @ObservationIgnored private var pauseDeadline: Date?
     @ObservationIgnored private var reflectionNote = ""
     @ObservationIgnored lazy var reflection = ReflectionPanelController(model: self)
     @ObservationIgnored lazy var appBlocker = AppBlocker(model: self)
@@ -76,9 +77,15 @@ final class AppModel {
     @ObservationIgnored private let notifications: TimerNotificationDelivery
     @ObservationIgnored private let runsSystemEffects: Bool
     @ObservationIgnored private var suspendedReflectionID: String?
+    /// How many full reloads ran, for tests that hold the app to one reload per change.
+    @ObservationIgnored private(set) var reloadCount = 0
+    /// When the running session's pause reaches its limit and ends (PRODUCT §6). The tick compares the clock with
+    /// this in memory and reloads once when it passes; the reload's read persists the stop. Nil when nothing is paused.
+    @ObservationIgnored private var pauseDeadline: Date?
 
     init(store suppliedStore: Store? = nil, clock: @escaping () -> RecoveryInstant = RecoverySystemClock.now,
          notifications: TimerNotificationDelivery = .system, runsSystemEffects: Bool = true) {
+        var loadedRevision: Int64 = 0
         self.clock = clock
         self.notifications = notifications
         self.runsSystemEffects = runsSystemEffects
@@ -96,18 +103,20 @@ final class AppModel {
             }
             nextCloseCheck = date.addingTimeInterval(60)
             try store.settleExpiredPause(now: date)
+            loadedRevision = try store.dataRevision()
             snapshot = try store.snapshot(for: DayKey(date), now: date)
             inbox = try store.inbox()
             carryover = try store.carryover(before: DayKey(date))
             upcoming = try store.upcoming(now: date)
             logbook = try store.logbook()
-            tagSummaries = try store.tagSummaries()
+            liveTags = try store.tags()
             deferredReflections = try store.deferredReflections()
             dayCloses = try store.recentDayCloses()
             blocking = BlockingState(status: try store.blockStatus(now: date), now: date)
         } catch {
             fatalError("Three can't open its database: \(error)")
         }
+        revision = loadedRevision
         pauseDeadline = snapshot.running?.pauseExpiry
         // THREE_OPEN=inbox|upcoming|done|tags opens on that view, and day|history|trends opens
         // the Review sheet there, for screenshots and scripts. Anything else stays on Today.
@@ -127,7 +136,7 @@ final class AppModel {
         invalidateRecovery(affected)
         reconcile()
         guard runsSystemEffects else { return }
-        signalToken = ChangeSignal.observe(databasePath: store.db.path) { [weak self] in self?.reload() }
+        signalToken = ChangeSignal.observe(databasePath: store.db.path) { [weak self] in self?.changeSignalReceived() }
         let ticker = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
@@ -282,15 +291,26 @@ final class AppModel {
         }
     }
 
+    /// Another process, or this one, posted ChangeSignal. The signal carries no payload, so the data revision says
+    /// whether there is anything new: an action's own write was already loaded by `perform`'s reload.
+    func changeSignalReceived() {
+        if let current = try? store.dataRevision(), current == revision { return }
+        reload()
+    }
+
     func reload(checkClose: Bool = true) {
+        reloadCount += 1
         let selectedBefore = selectedTask?.id
         defer { if selectedTask?.id != selectedBefore { dialOverride = nil } }
         now = clock().date
         refreshRecovery()
         do {
             if checkClose { checkDayClose(at: now) }
-            let before = snapshot.running
+            // Writes this reload makes come first; the revision is read before the data, so a write that lands
+            // part-way through brings one more reload rather than being missed.
             try store.settleExpiredPause(now: now)
+            let loaded = try store.dataRevision()
+            let before = snapshot.running
             snapshot = try store.snapshot(for: DayKey(now), now: now)
             pauseDeadline = snapshot.running?.pauseExpiry
             if let before, let running, before.id == running.id,
@@ -301,9 +321,10 @@ final class AppModel {
             carryover = try store.carryover(before: snapshot.day)
             upcoming = try store.upcoming(now: now)
             logbook = try store.logbook()
-            tagSummaries = try store.tagSummaries()
+            liveTags = try store.tags()
             deferredReflections = try store.deferredReflections()
             dayCloses = try store.recentDayCloses()
+            revision = loaded
             if let id = selectedTaskId, !snapshot.tasks.contains(where: { $0.id == id && $0.task.status.isOpen }) {
                 selectedTaskId = nil
             }
@@ -640,8 +661,6 @@ final class AppModel {
     }
 
     var liveCategories: [ThreeCore.Category] { snapshot.categories.filter { !$0.archived } }
-
-    var liveTags: [Tag] { tagSummaries.map(\.tag).sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending } }
 
     /// Quick add: `#category`, a duration and a day word override the defaults. Returns whether a task was added.
     @discardableResult

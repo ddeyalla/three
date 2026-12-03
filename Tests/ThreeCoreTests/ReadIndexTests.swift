@@ -158,7 +158,7 @@ private struct HotReads: Equatable {
 
 private func tableCounts(_ store: Store) throws -> [String: Int] {
     try store.db.read { db in
-        let tables = try String.fetchAll(db, sql: "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> 'grdb_migrations'")
+        let tables = try String.fetchAll(db, sql: "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('grdb_migrations', 'dataRevision')")
         return try Dictionary(uniqueKeysWithValues: tables.map { ($0, try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM \"\($0)\"") ?? 0) })
     }
 }
@@ -248,7 +248,7 @@ private let expectedIndexes: [String: [String]] = [
         #expect(after["tagSummaries links"]?.hasPrefix("SCAN taskTag") == true, "\(after["tagSummaries links"] ?? "-")")
         let names = try store.db.read { try String.fetchAll($0, sql: "SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL ORDER BY name") }
         #expect(Set(expectedIndexes.values.flatMap { $0 }).isSubset(of: names))
-        #expect(try store.db.read { try String.fetchAll($0, sql: "SELECT identifier FROM grdb_migrations") }.last == "v13-read-indexes")
+        #expect(try store.db.read { try String.fetchAll($0, sql: "SELECT identifier FROM grdb_migrations") }.contains("v13-read-indexes"))
     }
     let after = try upgraded.db.read { try hotPlans($0, today: today) }
     for name in before.keys.sorted() {

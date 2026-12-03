@@ -194,6 +194,21 @@ extension Store {
         }
     }
 
+    /// `stats(from:through:now:calendar:)` read off the caller's thread. Cancelling the calling task interrupts
+    /// the read, so a superseded load stops instead of finishing in the background.
+    public func loadStats(from: DayKey? = nil, through: DayKey? = nil, now: Date = Date(),
+                          calendar: Calendar = .current) async throws -> StatsReport {
+        let today = DayKey(now, calendar: calendar)
+        let through = through ?? today
+        let from = from ?? through.adding(days: -27)
+        let range = try HistoryRange(from: from, through: through, calendar: calendar)
+        guard through <= today else { throw ThreeError.invalid("Statistics cannot include future dates.") }
+        try await settleExpiredPauseInBackground(now: now)
+        return try await db.read { db in
+            try self.stats(from: from, through: through, today: today, now: now, calendar: calendar, range: range, db: db)
+        }
+    }
+
     private func stats(from: DayKey, through: DayKey, today: DayKey, now: Date, calendar: Calendar,
                        range: HistoryRange, db: Database) throws -> StatsReport {
         let history = try historyReport(from: from, through: through, now: now, range: range, db: db)

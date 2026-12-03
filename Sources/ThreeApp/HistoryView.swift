@@ -45,16 +45,20 @@ struct HistoryView: View {
         case failed(String)
     }
 
+    /// Changes only when data changes, the month or day turns, or Try Again is pressed; not on every reload.
     private struct ReadKey: Equatable {
         let month: String
-        let revision: Date
+        let revision: Int64
+        let day: DayKey
         let refresh: Int
     }
 
     private var range: HistoryMonth? { HistoryMonth(containing: month) }
     private var monthKey: String { range?.key ?? "unavailable" }
     private var isThisMonth: Bool { HistoryMonth(containing: Date())?.key == monthKey }
-    private var readKey: ReadKey { ReadKey(month: monthKey, revision: model.snapshot.takenAt, refresh: refresh) }
+    private var readKey: ReadKey {
+        ReadKey(month: monthKey, revision: model.revision, day: model.snapshot.day, refresh: refresh)
+    }
 
     var body: some View {
         HStack(alignment: .top, spacing: 0) {
@@ -224,9 +228,8 @@ struct HistoryView: View {
         // Refresh in place; only a new month (or a failure) shows the spinner.
         if case .loaded(let shown) = state, shown.from == from {} else { state = .loading }
         do {
-            let report = try await Task.detached(priority: .userInitiated) {
-                try store.historyReport(from: from, through: through, calendar: calendar)
-            }.value
+            // Cancelled with this task when the key changes, which interrupts the read.
+            let report = try await store.loadHistoryReport(from: from, through: through, calendar: calendar)
             guard !Task.isCancelled else { return }
             state = .loaded(report)
         } catch {

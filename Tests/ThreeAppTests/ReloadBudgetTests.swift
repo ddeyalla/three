@@ -100,12 +100,49 @@ private final class BudgetFixture {
         let model = fixture.model()
         defer { model.shutdown() }
         let writes = WriteCounter(fixture.store)
+        let reloads = model.reloadCount
         for _ in 0..<60 {
             fixture.seconds += 1
             model.tick()
         }
         print("BUDGET writes in the minute a pause expires:", writes.value)
         #expect(writes.value == 1)
+        #expect(model.reloadCount - reloads == 1)
         #expect(model.running == nil)
+        // The app's own signal for that write doesn't reload again.
+        model.changeSignalReceived()
+        #expect(model.reloadCount - reloads == 1)
+    }
+
+    /// An action reloads once, and its own change signal doesn't reload again.
+    @Test func aLocalActionReloadsOnce() throws {
+        let fixture = try BudgetFixture()
+        defer { fixture.cleanup() }
+        _ = try fixture.store.addTask(NewTask(title: "Local", category: "Coding", blockMinutes: 45), day: DayKey(fixture.start), source: .app)
+        let model = fixture.model()
+        defer { model.shutdown() }
+        let before = model.reloadCount
+        model.perform { try fixture.store.addTask(NewTask(title: "Another", category: "Coding", blockMinutes: 30), day: DayKey(fixture.start), source: .app) }
+        // The Darwin notification for that write arrives after perform has already reloaded.
+        model.changeSignalReceived()
+        print("BUDGET reloads per local action:", model.reloadCount - before)
+        #expect(model.reloadCount - before == 1)
+        #expect(model.snapshot.tasks.map(\.task.title) == ["Local", "Another"])
+    }
+
+    /// A write from another process (the CLI, MCP or the browser host) reloads exactly once.
+    @Test func anExternalChangeReloadsOnce() throws {
+        let fixture = try BudgetFixture()
+        defer { fixture.cleanup() }
+        let model = fixture.model()
+        defer { model.shutdown() }
+        let cli = try Store(url: fixture.url)
+        _ = try cli.addTask(NewTask(title: "From the CLI", category: "Coding", blockMinutes: 30), day: DayKey(fixture.start), source: .cli)
+        let before = model.reloadCount
+        model.changeSignalReceived()
+        model.changeSignalReceived()
+        print("BUDGET reloads per external change:", model.reloadCount - before)
+        #expect(model.reloadCount - before == 1)
+        #expect(model.snapshot.tasks.map(\.task.title) == ["From the CLI"])
     }
 }
