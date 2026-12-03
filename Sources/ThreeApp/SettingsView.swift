@@ -11,15 +11,15 @@ struct SettingsView: View {
     var notch: NotchController?
 
     var body: some View {
-        @Bindable var model = model
-        TabView(selection: $model.settingsTab) {
+        @Bindable var navigation = model.navigation
+        TabView(selection: $navigation.settingsTab) {
             Tab("Timer", systemImage: "timer", value: .timer) { TimerSettings(notch: notch) }
             Tab("Planning", systemImage: "calendar", value: .planning) { PlanningSettingsView() }
             Tab("Categories", systemImage: "circle.grid.2x2", value: .categories) { CategorySettings() }
             Tab("Blocking", systemImage: "hand.raised", value: .blocking) { BlockingSettings() }
             Tab("Connect", systemImage: "point.3.connected.trianglepath.dotted", value: .connect) { ConnectSettings() }
             Tab("Setup", systemImage: "keyboard", value: .setup) {
-                NativeSetupSettings { model.settingsTab = .connect }
+                NativeSetupSettings { model.navigation.settingsTab = .connect }
             }
         }
         .frame(width: 520, height: 460)
@@ -82,12 +82,10 @@ private struct TimerSettings: View {
     private func stepper(_ title: String, _ value: Int, _ range: ClosedRange<Int>, step: Int,
                          _ set: @escaping (inout Preferences, Int) -> Void) -> some View {
         LabeledContent(title) {
-            HStack(spacing: 8) {
+            HStack(spacing: Space.sm) {
                 Text("\(value) min").monospacedDigit()
                 Stepper(title, value: Binding(get: { value }, set: { new in
-                    var p = model.snapshot.preferences
-                    set(&p, new)
-                    model.perform { try model.store.setPreferences(p) }
+                    model.perform { try model.store.updatePreferences { set(&$0, new) } }
                 }), in: range, step: step)
                 .labelsHidden()
             }
@@ -139,8 +137,7 @@ private struct CategorySettings: View {
         let palette = ["#F2766B", "#6E9BF2", "#E5A84B", "#4FBF8B", "#A58AF0", "#5CC6D0", "#E57BB5", "#B8A27A"]
         let color = palette[model.snapshot.categories.count % palette.count]
         let name = newName
-        model.perform { try model.store.addCategory(name: name, colorHex: color) }
-        if model.error == nil { newName = "" }
+        if model.perform({ try model.store.addCategory(name: name, colorHex: color) }) { newName = "" }
     }
 }
 

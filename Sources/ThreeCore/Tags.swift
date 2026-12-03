@@ -33,6 +33,33 @@ public struct TagSummary: Hashable, Identifiable, Sendable {
     public var id: String { tag.id }
 }
 
+/// One tagged task's focus sessions, each worked out once for `Store.tagSummaries`.
+private struct TaggedFocus {
+    struct Worked {
+        var seconds: TimeInterval
+        var recent: Bool
+        var day: DayKey
+        var lastWorked: Date
+    }
+
+    var sessions: [Worked] = []
+    /// The task's own total, summed in session order like the per-title line it feeds.
+    var seconds: TimeInterval = 0
+    var lastWorked: Date?
+
+    mutating func append(_ session: Worked) {
+        sessions.append(session)
+        seconds += session.seconds
+        lastWorked = max(lastWorked ?? session.lastWorked, session.lastWorked)
+    }
+}
+
+private func latest(_ a: Date?, _ b: Date?) -> Date? {
+    guard let a else { return b }
+    guard let b else { return a }
+    return max(a, b)
+}
+
 /// Done tasks for one day, newest day first in `Store.logbook`.
 public struct LoggedDay: Hashable, Sendable {
     public var day: DayKey
@@ -57,52 +84,90 @@ extension Store {
         }
     }
 
-    /// Every tag with its time, most recently worked first; tags never worked on come last, by name.
+    /// Every tag with its time, most recently worked first; tags never worked on come last, by name. Settles an
+    /// expired pause first, so a forgotten pause counts only up to its limit.
     public func tagSummaries(includeArchived: Bool = false, now: Date = Date()) throws -> [TagSummary] {
-        try db.read { db in
-            let tags = try (includeArchived ? Tag.all() : Tag.filter(Column("archived") == false)).fetchAll(db)
-            let links = try Row.fetchAll(db, sql: """
-                SELECT taskTag.tagId, task.id, task.title, task.status FROM taskTag
-                JOIN task ON task.id = taskTag.taskId WHERE task.deletedAt IS NULL
-                """)
-            let taskIds = Array(Set(links.map { $0["id"] as String }))
-            var sessions: [String: [Session]] = [:]
-            if !taskIds.isEmpty {
-                for s in try Session.filter(taskIds.contains(Column("taskId")) && Column("kind") == SessionKind.focus).fetchAll(db) {
-                    sessions[s.taskId!, default: []].append(s)
-                }
+        try settleExpiredPause(now: now)
+        return try db.read { db in try tagSummaries(includeArchived: includeArchived, now: now, db) }
+    }
+
+    /// `tagSummaries(includeArchived:now:)` read off the caller's thread, interrupted if the calling task is cancelled.
+    public func loadTagSummaries(includeArchived: Bool = false, now: Date = Date()) async throws -> [TagSummary] {
+        try await settleExpiredPauseInBackground(now: now)
+        return try await db.read { db in try self.tagSummaries(includeArchived: includeArchived, now: now, db) }
+    }
+
+    private func tagSummaries(includeArchived: Bool, now: Date, _ db: Database) throws -> [TagSummary] {
+        let tags = try (includeArchived ? Tag.all() : Tag.filter(Column("archived") == false)).fetchAll(db)
+        // Link order decides the order of the floating-point sums below, so it is pinned to the table's own order.
+        // Columns are read by position: a name lookup lowercases the name on every row.
+        let linkCursor = try Row.fetchCursor(db, sql: """
+            SELECT taskTag.tagId, task.id, task.title, task.status FROM taskTag
+            JOIN task ON task.id = taskTag.taskId WHERE task.deletedAt IS NULL ORDER BY taskTag.rowid
+            """).map { row -> (tagId: String, taskId: String, title: String, done: Bool) in
+                (row[0], row[1], row[2], (row[3] as String) == TaskStatus.done.rawValue)
             }
-            let weekAgo = now.addingTimeInterval(-7 * 86_400)
-            let byTag = Dictionary(grouping: links, by: { $0["tagId"] as String })
-            return tags.map { tag in
-                let rows = byTag[tag.id] ?? []
-                let all = rows.flatMap { sessions[$0["id"] as String] ?? [] }
-                var work: [String: TagSummary.Work] = [:]
-                for row in rows {
-                    let title: String = row["title"]
-                    let mine = sessions[row["id"] as String] ?? []
-                    var w = work[title] ?? .init(title: title, seconds: 0, lastWorked: nil, done: false)
-                    w.seconds += mine.reduce(0) { $0 + $1.elapsed(at: now) }
-                    w.lastWorked = ([w.lastWorked] + mine.map { $0.endedAt ?? now }).compactMap { $0 }.max()
-                    w.done = w.done || (row["status"] as String) == TaskStatus.done.rawValue
-                    work[title] = w
+        let links = try Array(linkCursor)
+        // Each tagged task's focus, read once with only the columns elapsed time needs, oldest row first.
+        // Elapsed time, day and last-worked are worked out once per session, not once per tag.
+        var focus: [String: TaggedFocus] = [:]
+        let weekAgo = now.addingTimeInterval(-7 * 86_400)
+        let sessions = try Row.fetchCursor(db, sql: """
+            SELECT taskId, startedAt, pausedAt, pausedSeconds, endedAt, recoveryTrimSeconds FROM session
+            WHERE kind = ? AND taskId IN (SELECT taskTag.taskId FROM taskTag JOIN task ON task.id = taskTag.taskId WHERE task.deletedAt IS NULL)
+            ORDER BY taskId, rowid
+            """, arguments: [SessionKind.focus])
+        while let row = try sessions.next() {
+            let startedAt: Date = row[1], endedAt: Date? = row[4]
+            let session = Session(id: "", taskId: nil, kind: .focus, plannedSeconds: 0, startedAt: startedAt,
+                                  pausedAt: row[2], pausedSeconds: row[3], endedAt: endedAt,
+                                  endReason: nil, outcome: nil, focusRating: nil, note: nil, updatedAt: startedAt,
+                                  recoveryTrimSeconds: row[5])
+            focus[row[0] as String, default: TaggedFocus()].append(
+                .init(seconds: session.elapsed(at: now), recent: startedAt >= weekAgo, day: DayKey(startedAt), lastWorked: endedAt ?? now))
+        }
+        let byTag = Dictionary(grouping: links, by: \.tagId)
+        return tags.map { tag in
+            let rows = byTag[tag.id] ?? []
+            var work: [String: TagSummary.Work] = [:]
+            // Left folds in link order, then session order: the same additions in the same order as one pass over all.
+            var seconds: TimeInterval = 0, recentSeconds: TimeInterval = 0
+            var days = Set<DayKey>(), lastWorked: Date?
+            for row in rows {
+                let title = row.title
+                let mine = focus[row.taskId] ?? TaggedFocus()
+                var w = work[title] ?? .init(title: title, seconds: 0, lastWorked: nil, done: false)
+                w.seconds += mine.seconds
+                w.lastWorked = latest(w.lastWorked, mine.lastWorked)
+                w.done = w.done || row.done
+                work[title] = w
+                for s in mine.sessions {
+                    seconds += s.seconds
+                    if s.recent { recentSeconds += s.seconds }
+                    days.insert(s.day)
                 }
-                return TagSummary(
-                    tag: tag,
-                    seconds: all.reduce(0) { $0 + $1.elapsed(at: now) },
-                    recentSeconds: all.filter { $0.startedAt >= weekAgo }.reduce(0) { $0 + $1.elapsed(at: now) },
-                    daysWorked: Set(all.map { DayKey($0.startedAt) }).count,
-                    lastWorked: all.map { $0.endedAt ?? now }.max(),
-                    work: work.values.sorted { ($0.lastWorked ?? .distantPast, $1.title) > ($1.lastWorked ?? .distantPast, $0.title) }
-                )
+                lastWorked = latest(lastWorked, mine.lastWorked)
             }
-            .sorted { a, b in
-                switch (a.lastWorked, b.lastWorked) {
-                case let (x?, y?): x > y
-                case (_?, nil): true
-                case (nil, _?): false
-                case (nil, nil): a.tag.name.localizedCaseInsensitiveCompare(b.tag.name) == .orderedAscending
+            return TagSummary(
+                tag: tag,
+                seconds: seconds,
+                recentSeconds: recentSeconds,
+                daysWorked: days.count,
+                lastWorked: lastWorked,
+                // Latest first, then by title: the same order as comparing (lastWorked, title) tuples, without
+                // building a tuple per comparison.
+                work: work.values.sorted { a, b in
+                    let x = a.lastWorked ?? .distantPast, y = b.lastWorked ?? .distantPast
+                    return x != y ? x > y : a.title < b.title
                 }
+            )
+        }
+        .sorted { a, b in
+            switch (a.lastWorked, b.lastWorked) {
+            case let (x?, y?): x > y
+            case (_?, nil): true
+            case (nil, _?): false
+            case (nil, nil): a.tag.name.localizedCaseInsensitiveCompare(b.tag.name) == .orderedAscending
             }
         }
     }
@@ -111,8 +176,9 @@ extension Store {
     public func logbook(days: Int = 30, today: DayKey = .today) throws -> [LoggedDay] {
         try db.read { db in
             let since = today.adding(days: -(days - 1)).startDate
+            // Tasks finished at the same instant keep the order they were added in.
             let found = try Row.fetchAll(db, sql: """
-                SELECT * FROM task WHERE status = 'done' AND deletedAt IS NULL AND doneAt >= ? ORDER BY doneAt DESC
+                SELECT * FROM task WHERE status = 'done' AND deletedAt IS NULL AND doneAt >= ? ORDER BY doneAt DESC, rowid
                 """, arguments: [since])
             let doneAt = Dictionary(uniqueKeysWithValues: found.map { ($0["id"] as String, $0["doneAt"] as Date) })
             let rows = try rows(for: try found.map { try FocusTask(row: $0) }, db)
@@ -167,22 +233,6 @@ extension Store {
         }
     }
 
-    /// Replaces a task's tags with `names`, creating any that don't exist yet.
-    public func setTags(_ taskId: String, _ names: [String]) throws {
-        try write { db in
-            _ = try editableTask(taskId, db)
-            try db.execute(sql: "DELETE FROM taskTag WHERE taskId = ?", arguments: [taskId])
-            try link(taskId, to: names, db)
-        }
-    }
-
-    public func addTag(_ name: String, to taskId: String) throws {
-        try write { db in
-            _ = try editableTask(taskId, db)
-            try link(taskId, to: [name], db)
-        }
-    }
-
     public func removeTag(_ tagId: String, from taskId: String) throws {
         try write { db in
             _ = try editableTask(taskId, db)
@@ -208,7 +258,7 @@ extension Store {
 
 extension Tag {
     /// "@Onboarding " → "Onboarding". Spaces become hyphens so the name can be typed back as one token.
-    static func clean(_ name: String) -> String {
+    public static func clean(_ name: String) -> String {
         var s = name.trimmingCharacters(in: .whitespacesAndNewlines)
         while s.hasPrefix("@") { s.removeFirst() }
         return s.split(separator: " ").joined(separator: "-")

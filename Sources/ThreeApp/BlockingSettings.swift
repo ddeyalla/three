@@ -35,7 +35,7 @@ struct BlockingSettings: View {
     var body: some View {
         let setup = ChromeSetup.forThisApp
         let link = ChromeLink(manifest: setup.manifestStatus(), launcher: setup.launcher.path, browsers: state.status.browsers,
-                              chromeRunning: !NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").isEmpty,
+                              chromeRunning: ChromeLink.chromeIsRunning,
                               now: state.now)
         Form {
             Section {
@@ -61,12 +61,12 @@ struct BlockingSettings: View {
             Text("Chrome will stop blocking sites until you set it up again.")
         }
         .onAppear(perform: claimChromeSetup)
-        .onChange(of: model.chromeSetupRequested) { claimChromeSetup() }
+        .onChange(of: model.navigation.chromeSetupRequested) { claimChromeSetup() }
     }
 
     private func claimChromeSetup() {
-        guard model.chromeSetupRequested else { return }
-        model.chromeSetupRequested = false
+        guard model.navigation.chromeSetupRequested else { return }
+        model.navigation.chromeSetupRequested = false
         settingUpChrome = true
     }
 
@@ -139,9 +139,7 @@ struct BlockingSettings: View {
                 }
             }
             if let note = listNote {
-                HStack(alignment: .firstTextBaseline, spacing: Space.sm) {
-                    if note.isProblem { Image(systemName: "exclamationmark.circle.fill").foregroundStyle(Theme.overrun) }
-                    Text(note.message).fixedSize(horizontal: false, vertical: true)
+                ProblemRow(note.message, isProblem: note.isProblem) {
                     Spacer(minLength: Space.xs)
                     if let suggestion = note.suggestion {
                         Button("Block \(suggestion.rawValue)") { add(.domain(suggestion)) }
@@ -169,12 +167,11 @@ struct BlockingSettings: View {
 
     private func addPreset(_ preset: BlockPreset) {
         do {
-            try model.store.addBlockPreset(preset)
+            try model.blocker.change { try $0.addBlockPreset(preset) }
             listNote = nil
         } catch {
             listNote = ListNote(message: error.localizedDescription)
         }
-        model.refreshBlocking()
     }
 
     private func addSite(_ text: String) {
@@ -188,13 +185,13 @@ struct BlockingSettings: View {
         }
     }
 
-    /// The Store hands back the rule that now covers the site, so a rule that existed before is a duplicate.
+    /// The Store says, from inside the same write, whether the site was already blocked by this or a broader rule.
     /// Typed bundle identifiers and .app paths arrive here as apps, by the same rule as `three block add`.
     private func add(_ target: BlockTarget) {
         do {
-            let before = Set(try model.store.blockStatus().rules.filter(\.enabled).map(\.id))
-            let rule = try model.store.addBlockRule(target)
-            if before.contains(rule.id) {
+            guard let addition = try model.blocker.change({ try $0.addBlockRulesReportingOutcome([target]) }).first else { return }
+            let rule = addition.rule
+            if addition.wasAlreadyBlocked {
                 listNote = ListNote(message: rule.target == target
                                     ? "\(target.value) is already on your list."
                                     : "\(target.value) is already covered by \(rule.target.value).", isProblem: false)
@@ -207,7 +204,6 @@ struct BlockingSettings: View {
         } catch {
             listNote = ListNote(message: error.localizedDescription)
         }
-        model.refreshBlocking()
     }
 
     private func chooseApps() {
@@ -220,8 +216,8 @@ struct BlockingSettings: View {
         panel.message = "Choose apps to hide during focus."
         guard panel.runModal() == .OK else { return }
         var notes: [String] = []
-        let before = Set((try? model.store.blockStatus().rules.filter(\.enabled).map(\.id)) ?? [])
-        for url in panel.urls {
+        // One transaction per app, so one refusal doesn't undo the others; one re-read after them all.
+        model.blocker.change { store in for url in panel.urls {
             let name = FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
             guard let id = Bundle(url: url)?.bundleIdentifier else {
                 notes.append("\(name) can't be blocked.")
@@ -232,23 +228,21 @@ struct BlockingSettings: View {
                 continue
             }
             do {
-                let rule = try model.store.addBlockRule(.app(AppBundleID(parsing: id)))
-                if before.contains(rule.id) { notes.append("\(name) is already on your list.") }
+                let addition = try store.addBlockRulesReportingOutcome([.app(AppBundleID(parsing: id))]).first
+                if addition?.wasAlreadyBlocked == true { notes.append("\(name) is already on your list.") }
             } catch BlockError.protectedApp {
                 notes.append(id.lowercased().hasPrefix("com.deyalla.three") ? "Three can't block itself." : "Three can't block \(name). Your Mac needs it.")
             } catch {
                 notes.append(error.localizedDescription)
             }
-        }
+        } }
         listNote = notes.isEmpty ? nil : ListNote(message: notes.joined(separator: " "))
-        model.refreshBlocking()
     }
 
     /// Removes each rule in turn and stops at the Store's first refusal (blocking started since the button was drawn).
     private func remove(_ rules: [BlockRule]) -> String? {
-        defer { model.refreshBlocking() }
         do {
-            for rule in rules { try model.store.removeBlockRule(rule.id) }
+            try model.blocker.change { store in for rule in rules { try store.removeBlockRule(rule.id) } }
             return nil
         } catch {
             return error.localizedDescription
@@ -312,7 +306,7 @@ struct BlockingSettings: View {
                             .help(lockHelp ?? "Stop Chrome from asking Three what to block")
                     }
                 }
-                if let chromeNote { problem(chromeNote) }
+                if let chromeNote { ProblemRow(chromeNote) }
                 LabeledContent("Not covered") {
                     Text("Safari, Firefox and other browsers, Chrome profiles without the extension, Guest and Incognito windows, videos embedded in other sites, and apps that show web pages.")
                         .foregroundStyle(.secondary)
@@ -346,17 +340,16 @@ struct BlockingSettings: View {
                     .help(lockHelp ?? "Edit these hours")
                     RemoveButton(name: FocusHoursGroup.dayLabel(group.days), locked: locked, lockHelp: lockHelp) {
                         do {
-                            try model.store.removeFocusWindows(group.ids)
+                            try model.blocker.change { try $0.removeFocusWindows(group.ids) }
                             hoursNote = nil
                         } catch {
                             hoursNote = error.localizedDescription
                         }
-                        model.refreshBlocking()
                     }
                 }
             }
             Button("Add Focus Hours…") { editing = HoursEditor(group: nil) }
-            if let hoursNote { problem(hoursNote) }
+            if let hoursNote { ProblemRow(hoursNote) }
         } header: {
             Text("Focus hours")
         } footer: {
@@ -365,22 +358,14 @@ struct BlockingSettings: View {
         }
     }
 
-    private func problem(_ message: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: Space.sm) {
-            Image(systemName: "exclamationmark.circle.fill").foregroundStyle(Theme.overrun)
-            Text(message).fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
     private func removeConnection(_ setup: ChromeSetup) {
         do {
-            try model.store.removeChromeConnection(setup)
+            try model.blocker.change { try $0.removeChromeConnection(setup) }
             chromeNote = nil
         } catch {
             chromeNote = error.localizedDescription
             showingAdvanced = true
         }
-        model.refreshBlocking()
     }
 }
 
@@ -446,249 +431,5 @@ private struct RemoveButton: View {
         .disabled(locked)
         .help(lockHelp ?? "Remove \(name)")
         .accessibilityLabel("Remove \(name)")
-    }
-}
-
-// MARK: Focus hours sheet
-
-struct HoursEditor: Identifiable {
-    let id = UUID()
-    /// nil adds new hours.
-    let group: FocusHoursGroup?
-}
-
-private struct FocusHoursSheet: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
-    let editor: HoursEditor
-    @State private var days: Set<Weekday>
-    @State private var from: Date
-    @State private var to: Date
-    @State private var error: String?
-
-    init(editor: HoursEditor) {
-        self.editor = editor
-        let g = editor.group
-        _days = State(initialValue: Set(g?.days ?? [.monday, .tuesday, .wednesday, .thursday, .friday]))
-        _from = State(initialValue: (g?.start ?? ClockTime(minutes: 600)!).date)
-        _to = State(initialValue: (g?.end ?? ClockTime(minutes: 780)!).date)
-    }
-
-    private var start: ClockTime { ClockTime(from) }
-    private var end: ClockTime { ClockTime.windowEnd(to) }
-
-    /// What stops Add, said where the person looks, never as a red error.
-    private var problem: String? {
-        if days.isEmpty { return "Pick at least one day." }
-        if start == end { return "Start and end need to be different." }
-        let others = model.blocking.status.windows.filter { !(editor.group?.ids.contains($0.id) ?? false) }
-        if days.allSatisfy({ d in others.contains { $0.weekday == d && $0.start == start && $0.end == end } }) {
-            return "These hours are already set."
-        }
-        return nil
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: Space.lg) {
-            Text(editor.group == nil ? "Add focus hours" : "Edit focus hours")
-                .font(Typo.heading)
-            Grid(alignment: .leading, horizontalSpacing: Space.md, verticalSpacing: Space.md) {
-                GridRow {
-                    Text("Days").foregroundStyle(.secondary)
-                    HStack(spacing: Space.xs) {
-                        ForEach(Weekday.localOrder, id: \.self) { day in
-                            Toggle(day.veryShort, isOn: Binding(
-                                get: { days.contains(day) },
-                                set: { on in if on { days.insert(day) } else { days.remove(day) } }))
-                                .toggleStyle(.button)
-                                .accessibilityLabel(day.full)
-                        }
-                    }
-                }
-                GridRow {
-                    Text("From").foregroundStyle(.secondary)
-                    DatePicker("From", selection: $from, displayedComponents: .hourAndMinute).labelsHidden()
-                }
-                // The label sits on the picker's line, not halfway down to the caption under it.
-                GridRow(alignment: .firstTextBaseline) {
-                    Text("To").foregroundStyle(.secondary)
-                    VStack(alignment: .leading, spacing: Space.xs) {
-                        DatePicker("To", selection: $to, displayedComponents: .hourAndMinute).labelsHidden()
-                        if end < start || end.minutes == 1440 {
-                            Text("Ends the next day at \(end.formatted)")
-                                .font(Typo.meta)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-            }
-            if let message = error ?? problem {
-                HStack(alignment: .firstTextBaseline, spacing: Space.sm) {
-                    if error != nil { Image(systemName: "exclamationmark.circle.fill").foregroundStyle(Theme.overrun) }
-                    Text(message)
-                        .foregroundStyle(error == nil ? .secondary : .primary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            HStack(spacing: Space.sm) {
-                if let group = editor.group {
-                    Button("Remove") { attempt { try model.store.removeFocusWindows(group.ids) } }
-                }
-                Spacer()
-                Button("Cancel") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Button(editor.group == nil ? "Add" : "Save") { save() }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(problem != nil)
-            }
-        }
-        .font(Typo.body)
-        .padding(Space.xl)
-        .frame(width: 420)
-        .onChange(of: days) { error = nil }
-        .onChange(of: from) { error = nil }
-        .onChange(of: to) { error = nil }
-    }
-
-    private func save() {
-        attempt {
-            let hours = try FocusHours(days: days, start: start, end: end)
-            if let group = editor.group {
-                try model.store.replaceFocusWindows(group.ids, with: hours)
-            } else {
-                try model.store.addFocusHours(hours)
-            }
-        }
-    }
-
-    private func attempt(_ change: () throws -> Void) {
-        do {
-            try change()
-            model.refreshBlocking()
-            dismiss()
-        } catch {
-            self.error = error.localizedDescription
-        }
-    }
-}
-
-// MARK: Chrome setup sheet
-
-/// Three steps the person takes in any order. Nothing is written until they click Add Connection.
-private struct ChromeSetupSheet: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
-    @State private var error: String?
-    @State private var copied = false
-    /// Bumped after a write; reading it in `body` makes the step re-read the files.
-    @State private var revision = 0
-
-    var body: some View {
-        let setup = ChromeSetup.forThisApp
-        let current = revision >= 0 && setup.isCurrent
-        let link = ChromeLink(manifest: setup.manifestStatus(), launcher: setup.launcher.path, browsers: model.blocking.status.browsers,
-                              chromeRunning: true, now: model.blocking.now)
-        VStack(alignment: .leading, spacing: Space.xl) {
-            Text("Set up Chrome")
-                .font(Typo.heading)
-            step(1, "Connect Three to Chrome") {
-                Text("Three writes a copy of the extension and a file that lets only it ask Three what to block:")
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                bullet(path: setup.extensionFolder.path)
-                bullet(path: setup.manifestURL.path)
-                DisclosureGroup("Show connection file") {
-                    Text((try? setup.manifestData()).flatMap { String(data: $0, encoding: .utf8) } ?? "")
-                        .font(Typo.code)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                if current {
-                    Label("Added", systemImage: "checkmark.circle.fill")
-                        .foregroundStyle(.secondary)
-                } else {
-                    Button(setup.manifestStatus() == .missing ? "Add Connection" : "Update Connection") { install(setup) }
-                        .buttonStyle(.borderedProminent)
-                }
-                if let error {
-                    HStack(alignment: .firstTextBaseline, spacing: Space.sm) {
-                        Image(systemName: "exclamationmark.circle.fill").foregroundStyle(Theme.overrun)
-                        Text(error).fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-            step(2, "Load the extension in Chrome") {
-                Text("In Chrome, open chrome://extensions, turn on Developer mode, click Load unpacked and choose the extension folder. Repeat in every profile you use for work.")
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: Space.sm) {
-                    Button(copied ? "Copied" : "Copy chrome://extensions") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString("chrome://extensions", forType: .string)
-                        copied = true
-                    }
-                    Button("Show Folder in Finder") { NSWorkspace.shared.activateFileViewerSelecting([setup.extensionFolder]) }
-                        .disabled(!FileManager.default.fileExists(atPath: setup.extensionFolder.path))
-                }
-                Text("Chrome warns that the extension can read and change data on all websites. That's how it stops a blocked site. It checks each address on your Mac and tells Three only which rule matched.")
-                    .font(Typo.meta)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            step(3, "Wait for Chrome to connect") {
-                if link.action == .remove {
-                    Label(link.value, systemImage: "checkmark.circle.fill")
-                } else {
-                    HStack(spacing: Space.sm) {
-                        ProgressView().controlSize(.small)
-                        Text(link.value == "Waiting for the extension" || link.value == "Not set up" ? "Waiting for Chrome…" : link.value)
-                    }
-                }
-                if let detail = link.detail {
-                    Text(detail)
-                        .font(Typo.meta)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            HStack {
-                Spacer()
-                Button("Done") { dismiss() }
-                    .keyboardShortcut(.defaultAction)
-            }
-        }
-        .font(Typo.body)
-        .padding(Space.xl)
-        .frame(width: 480)
-    }
-
-    private func step<Content: View>(_ number: Int, _ title: String, @ViewBuilder _ content: () -> Content) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: Space.md) {
-            Text("\(number)")
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: Space.sm) {
-                Text(title)
-                content()
-            }
-        }
-    }
-
-    private func bullet(path: String) -> some View {
-        Text(path)
-            .font(Typo.code)
-            .textSelection(.enabled)
-            .lineLimit(2)
-            .truncationMode(.middle)
-    }
-
-    private func install(_ setup: ChromeSetup) {
-        do {
-            try setup.install()
-            error = nil
-        } catch {
-            self.error = error.localizedDescription
-        }
-        revision += 1
     }
 }

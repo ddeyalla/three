@@ -139,7 +139,7 @@ private func statsEvent(_ store: Store, rule: String, session: String?, at: Stri
     let store = try statsStore()
     let source = try statsTask(store, day: "2026-11-01", tags: ["Three"])
     try statsSession(store, task: source, at: "2026-11-01T09:00:00Z", seconds: 600, rating: .okay)
-    let copy = try store.carryTask(source.id, to: DayKey("2026-11-02")!)
+    let copy = try store.carry(source.id, to: .day(DayKey("2026-11-02")!))
     try statsSession(store, task: copy, at: "2026-11-02T09:00:00Z", seconds: 1200)
     try store.commit(day: DayKey("2026-11-02")!)
     try store.db.write { db in
@@ -277,7 +277,7 @@ private func statsEvent(_ store: Store, rule: String, session: String?, at: Stri
     #expect(before.metrics.actualToPlanned.value == 0.4)
     let closed = try store.closeDay(DayKey("2026-11-01")!, now: DayKey("2026-11-01")!.startDate.addingTimeInterval(23 * 3600))
     guard case .closed = closed else { Issue.record("Expected a frozen close summary"); return }
-    try store.carryTask(b.id, to: DayKey("2026-11-03")!)
+    try store.carry(b.id, to: .day(DayKey("2026-11-03")!))
     let after = try read()
     #expect(after.metrics.completion.value == 0.5)
     #expect(after.metrics.committedPlannedSeconds == 4500)
@@ -326,17 +326,19 @@ private func statsEvent(_ store: Store, rule: String, session: String?, at: Stri
     let at = statsDate("2026-11-02T09:00:00Z")
     try store.startFocus(taskId: task.id, now: at)
     try store.finishFocus(outcome: .progress, rating: .okay, note: nil, markTaskDone: false,
-                          continuation: .break, now: at.addingTimeInterval(600))
+                          then: .takeBreak, now: at.addingTimeInterval(600))
     try store.stop(now: at.addingTimeInterval(900))
     try store.startFocus(taskId: task.id, now: at.addingTimeInterval(1200))
     try store.finishFocus(outcome: .progress, rating: .focused, note: nil, markTaskDone: false,
-                          breakDecision: .skipped, now: at.addingTimeInterval(1800))
+                          then: .stopSkippingBreak, now: at.addingTimeInterval(1800))
     try store.startFocus(taskId: task.id, now: at.addingTimeInterval(2100))
     try store.stop(now: at.addingTimeInterval(2400))
     try store.startFocus(taskId: task.id, now: at.addingTimeInterval(2700))
     try store.pause(now: at.addingTimeInterval(3000))
+    // Ten minutes into the pause the last block is still running, so its break choice is pending. (A pause past
+    // 15 minutes would have ended it as stopped.)
     let report = try store.stats(from: DayKey("2026-11-02")!, through: DayKey("2026-11-02")!,
-                                 now: at.addingTimeInterval(10000), calendar: statsCalendar())
+                                 now: at.addingTimeInterval(3600), calendar: statsCalendar())
     #expect(report.metrics.focusSeconds == 1800)
     #expect(report.metrics.breaks.endedFocusSessionCount == 3)
     #expect(report.metrics.breaks.pendingFocusSessionCount == 1)

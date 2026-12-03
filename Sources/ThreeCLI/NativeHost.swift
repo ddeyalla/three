@@ -5,7 +5,7 @@ import ThreeCore
 /// Chrome starts this through `Contents/Helpers/three-native-host`, passing the extension's origin. It reads
 /// the same database as the app, so Chrome blocking works with Three closed. stdout carries protocol frames
 /// only; diagnostics go to stderr.
-struct NativeHost: ParsableCommand {
+struct NativeHost: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "native-host",
         abstract: "Chrome's native messaging host. Chrome starts it; you don't need to.",
@@ -14,16 +14,19 @@ struct NativeHost: ParsableCommand {
     @Argument(help: "The calling extension's origin, which Chrome passes first.") var origin: String
     @Argument(parsing: .allUnrecognized, help: .hidden) var ignored: [String] = []
 
-    func run() throws {
+    /// On the main actor: `three` has an async entry point, so a synchronous run() would start on a pool thread
+    /// and trap in MainActor.assumeIsolated. The async entry point keeps draining the main queue while this waits.
+    @MainActor func run() async throws {
         guard origin == ChromeExtension.origin else {
             hostLog("refusing caller \(origin)")
             throw ExitCode(2)
         }
         signal(SIGPIPE, SIG_IGN)
-        let store = try Store()
-        let loop = MainActor.assumeIsolated { HostLoop(store: store) }
-        MainActor.assumeIsolated { loop.start() }
-        withExtendedLifetime(loop) { dispatchMain() }
+        let loop = HostLoop(store: try Store())
+        loop.start()
+        // Runs until Chrome closes stdin, which exits the process.
+        await withUnsafeContinuation { (_: UnsafeContinuation<Void, Never>) in }
+        withExtendedLifetime(loop) {}
     }
 }
 
@@ -60,6 +63,9 @@ final class HostLoop {
             let policy = try store.blockPolicy(now: now, calendar: .current)
             let state = BrowserState(policy)
             if state != sent || now >= sentAt.addingTimeInterval(NativeMessaging.heartbeat) {
+                if state != sent, state.omittedRules > 0 {
+                    hostLog("sending the oldest \(state.rules.count) site rules; \(state.omittedRules) more don't fit one Chrome message")
+                }
                 write(try state.frame(validUntil: now.addingTimeInterval(NativeMessaging.lease)))
                 sent = state
                 sentAt = now

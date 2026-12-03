@@ -18,7 +18,7 @@ struct SetupIntroduction: View {
                 Button("Connect tools…", action: openConnect)
                 if let openSetup {
                     Button("Permissions…", action: {
-                        model.settingsTab = .setup
+                        model.navigation.settingsTab = .setup
                         openSetup()
                     })
                 }

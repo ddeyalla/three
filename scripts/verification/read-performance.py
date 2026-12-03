@@ -78,9 +78,12 @@ def storage(database):
             "bytes": database.stat().st_size, "tables": counts}
 
 
+SCHEMA = "v14-data-revision"
+
+
 def check_schema(db):
     migrations = [x[0] for x in db.execute("SELECT identifier FROM grdb_migrations")]
-    assert migrations[-1] == "v12-sleep-recovery", migrations
+    assert migrations[-1] == SCHEMA, migrations
     assert db.execute("SELECT count(*) FROM recoveryGap").fetchone()[0] == 0
     assert db.execute("SELECT count(*) FROM recoveryImpact").fetchone()[0] == 0
     assert db.execute("SELECT count(*) FROM session WHERE recoveryTrimSeconds <> 0").fetchone()[0] == 0
@@ -381,7 +384,10 @@ def profile(probe, case, rpc, out, first):
             reply = probe.call(case)
             validate(reply["result"], case, first)
             completed += 1
-        code = sampler.wait(timeout=15)
+        try:
+            code = sampler.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            code = None  # `sample` can hang on some hosts; profiling is diagnostic only
         fallback = None
         if code != 0:
             fallback = run("ps", "-p", str(probe.process.pid), "-o", "pid=,%cpu=,time=,pagein=,comm=")
@@ -405,7 +411,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True, help="New directory under build/verification/non-calendar")
     parser.add_argument("--through", type=dt.date.fromisoformat, required=True)
     parser.add_argument("--samples", type=int, default=5)
-    parser.add_argument("--baseline", type=Path, help="Completed v12 run with preserved optimized artifacts")
+    parser.add_argument("--baseline", type=Path, help="Completed run on the same schema with preserved optimized artifacts")
     args = parser.parse_args()
     out = args.output.resolve()
     assert out.is_relative_to(EVIDENCE.resolve()) and not out.exists(), "Use a NEW scratch output directory"
@@ -427,7 +433,7 @@ def main():
         baseline = args.baseline.resolve()
         assert baseline.is_relative_to(EVIDENCE.resolve())
         previous = json.loads((baseline / "manifest.json").read_text())
-        assert previous["through"] == str(args.through) and previous["schema"] == "v12-sleep-recovery"
+        assert previous["through"] == str(args.through) and previous["schema"] == SCHEMA
         assert {k: v for k, v in inputs.items() if k != "Sources/ThreeCore/Stats.swift"} == {k: v for k, v in previous["product_inputs"].items() if k != "Sources/ThreeCore/Stats.swift"}
         assert previous["probe_source_sha256"] == sha(Path(__file__).with_suffix(".swift"))
         assert json.loads((baseline / "errors.json").read_text())["unexpected_errors_or_rejections"] == 0
@@ -454,7 +460,7 @@ def main():
     write(out / "manifest.json", {"claim": "Reusing History civil dates reduces linked-event conversion work; a latency difference is inconclusive when the alternating run spread exceeds the gap.",
                                   "head": run("git", "rev-parse", "HEAD").strip(), "cwd": str(ROOT),
                                   "binary": str(binary), "binary_sha256": sha(binary), "probe_sha256": sha(probe_binary),
-                                  "schema": "v12-sleep-recovery", "baseline": str(args.baseline.resolve()) if args.baseline else None,
+                                  "schema": SCHEMA, "baseline": str(args.baseline.resolve()) if args.baseline else None,
                                   "sides": [{"name": s["name"], "binary": str(s["binary"]), "binary_sha256": sha(s["binary"]),
                                              "probe_sha256": sha(s["probe_binary"])} for s in sides],
                                   "stats_source_sha256": sha(ROOT / "Sources/ThreeCore/Stats.swift"),

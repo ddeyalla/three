@@ -6,18 +6,15 @@ import ThreeCore
 /// numbers, then the five charts. Method notes and raw values sit behind each chart's Details.
 struct TrendsView: View {
     @Environment(AppModel.self) private var model
-    @State private var state = LoadState.loading
+    @State private var state = ReportLoad<StatsReport>.loading
     @State private var refresh = 0
     @State private var tagId = ""
 
-    private enum LoadState {
-        case loading
-        case loaded(StatsReport)
-        case failed(String)
-    }
 
+    /// Changes only when data changes, the day turns or Try Again is pressed; not on every reload.
     private struct ReadKey: Equatable {
-        var revision: Date
+        var revision: Int64
+        var day: DayKey
         var refresh: Int
     }
 
@@ -39,7 +36,7 @@ struct TrendsView: View {
             }
         }
         .font(Typo.body)
-        .task(id: ReadKey(revision: model.snapshot.takenAt, refresh: refresh)) { await load() }
+        .task(id: ReadKey(revision: model.revision, day: model.snapshot.day, refresh: refresh)) { await load() }
     }
 
     private func content(_ report: StatsReport) -> some View {
@@ -123,15 +120,9 @@ struct TrendsView: View {
         let calendar = Calendar.current
         // Refresh in place once something is shown; the spinner is for the first read only.
         if case .loaded = state {} else { state = .loading }
-        do {
-            let report = try await Task.detached(priority: .userInitiated) { try store.stats(calendar: calendar) }.value
-            guard !Task.isCancelled else { return }
-            if !report.tags.contains(where: { $0.id == tagId }) { tagId = "" }
-            state = .loaded(report)
-        } catch {
-            guard !Task.isCancelled else { return }
-            state = .failed(error.localizedDescription)
-        }
+        guard let read = await ReportLoad.read({ try await store.loadStats(calendar: calendar) }) else { return }
+        if let report = read.report, !report.tags.contains(where: { $0.id == tagId }) { tagId = "" }
+        state = read
     }
 }
 

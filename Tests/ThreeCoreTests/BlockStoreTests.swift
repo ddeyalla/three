@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import ThreeCore
 
@@ -14,6 +15,11 @@ private let utc: Calendar = {
 
 /// A Monday morning, inside the 10:00-13:00 focus hours some tests add.
 private let monday = ISO8601DateFormatter().date(from: "2026-11-02T10:30:00Z")!
+
+/// Turns a rule off the way a hand-edited or older database leaves it. The product only removes rules.
+private func disable(_ store: Store, _ id: String) throws {
+    try store.db.write { try $0.execute(sql: "UPDATE blockRule SET enabled = 0 WHERE id = ?", arguments: [id]) }
+}
 
 private func startFocus(_ store: Store, strict: Bool = false, at now: Date = monday) throws {
     let task = try store.addTask(NewTask(title: "Write PRD", category: "Coding", blockMinutes: 60, strict: strict), source: .cli)
@@ -43,6 +49,41 @@ private func startFocus(_ store: Store, strict: Bool = false, at now: Date = mon
     #expect(values == ["reddit.com", "redd.it", "com.tinyspeck.slackmacgap"])
 }
 
+@Test func addOutcomesComeFromTheWriteThatAddsTheRule() throws {
+    let store = try Store(url: freshURL())
+    let site = BlockTarget.domain(try BlockDomain(parsing: "reddit.com"))
+    #expect(try store.addBlockRulesReportingOutcome([site], now: monday).map(\.outcome) == [.added])
+    #expect(try store.addBlockRulesReportingOutcome([site], now: monday).map(\.outcome) == [.alreadyBlocked])
+    let sub = BlockTarget.domain(try BlockDomain(parsing: "old.reddit.com"))
+    let covered = try #require(try store.addBlockRulesReportingOutcome([sub], now: monday).first)
+    #expect(covered.outcome == .covered && covered.rule.target == site && covered.wasAlreadyBlocked)
+    let rule = try #require(try store.blockStatus(now: monday, calendar: utc).rules.first)
+    try disable(store, rule.id)
+    let back = try #require(try store.addBlockRulesReportingOutcome([site], now: monday).first)
+    #expect(back.outcome == .reenabled && !back.wasAlreadyBlocked && back.rule.id == rule.id)
+}
+
+/// The app used to read the rule list and then add, so two writers could both report a site as new.
+@Test func concurrentAddsOfOneSiteReportItNewExactlyOnce() throws {
+    let url = freshURL()
+    let stores = try (0..<6).map { _ in try Store(url: url) }
+    let site = BlockTarget.domain(try BlockDomain(parsing: "news.ycombinator.com"))
+    let outcomes = Mutex<[BlockRuleAddition.Outcome]>([])
+    let failures = Mutex<[String]>([])
+    DispatchQueue.concurrentPerform(iterations: stores.count) { i in
+        do {
+            let result = try stores[i].addBlockRulesReportingOutcome([site], now: monday)
+            outcomes.withLock { $0 += result.map(\.outcome) }
+        } catch {
+            failures.withLock { $0.append("\(error)") }
+        }
+    }
+    #expect(failures.withLock { $0 }.isEmpty)
+    let all = outcomes.withLock { $0 }
+    #expect(all.filter { $0 == .added }.count == 1 && all.filter { $0 == .alreadyBlocked }.count == stores.count - 1)
+    #expect(try stores[0].blockStatus(now: monday, calendar: utc).rules.count == 1)
+}
+
 @Test func classifiedBundleIdentifiersAreStoredAsAppRules() throws {
     let store = try Store(url: freshURL())
     try store.addBlockRules(["com.apple.Music", "news.ycombinator.com"].map { try BlockTarget(classifying: $0) }, now: monday)
@@ -53,7 +94,7 @@ private func startFocus(_ store: Store, strict: Bool = false, at now: Date = mon
 @Test func unsupportedRuleCountsRollBackAddsAndReenabling() throws {
     let store = try Store(url: freshURL())
     let disabled = try store.addBlockRule(.domain(BlockDomain(parsing: "disabled.example.com")))
-    try store.setBlockRule(disabled.id, enabled: false)
+    try disable(store, disabled.id)
     try store.db.write { db in
         for i in 0..<(BlockRule.maxDomains - 1) {
             try db.execute(sql: "INSERT INTO blockRule (id, kind, value, enabled, createdAt, updatedAt) VALUES (?, 'domain', ?, 1, ?, ?)",
@@ -69,11 +110,10 @@ private func startFocus(_ store: Store, strict: Bool = false, at now: Date = mon
     let final = try store.addBlockRule(.domain(BlockDomain(parsing: "last.example.com")))
     #expect(try store.addBlockRule(final.target).id == final.id)
     #expect(throws: BlockError.tooManyDomains) { try store.addBlockRule(disabled.target) }
-    #expect(throws: BlockError.tooManyDomains) { try store.setBlockRule(disabled.id, enabled: true) }
     #expect(try store.blockStatus().rules.first { $0.id == disabled.id }?.enabled == false)
     try store.addBlockRule(.app(AppBundleID(parsing: "com.example.allowed")))
     try store.removeBlockRule(final.id)
-    try store.setBlockRule(disabled.id, enabled: true)
+    try store.addBlockRule(disabled.target)
     #expect(try store.blockStatus().rules.filter { $0.enabled && $0.target.kind == "domain" }.count == BlockRule.maxDomains)
 }
 
@@ -88,7 +128,6 @@ private func startFocus(_ store: Store, strict: Bool = false, at now: Date = mon
     }
     try store.addBlockRule(.app(AppBundleID(parsing: "com.example.allowed")))
     #expect(try store.addBlockRule(.domain(BlockDomain(parsing: "legacy0.example.com"))).id == firstID)
-    try store.setBlockRule(firstID, enabled: true)
     #expect(throws: BlockError.tooManyDomains) { try store.addBlockPreset(.reddit) }
     #expect(try store.blockStatus().rules.filter { $0.target.kind == "domain" }.count == BlockRule.maxDomains + 1)
 }
@@ -100,13 +139,12 @@ private func startFocus(_ store: Store, strict: Bool = false, at now: Date = mon
     let during = monday.addingTimeInterval(60)
     let refused = BlockError.protectionActive(until: monday.addingTimeInterval(25 * 60))
     #expect(throws: refused) { try store.removeBlockRule(reddit.id, now: during, calendar: utc) }
-    #expect(throws: refused) { try store.setBlockRule(reddit.id, enabled: false, now: during, calendar: utc) }
     try store.addBlockPreset(.youtube, now: during)
-    try store.setBlockRule(reddit.id, enabled: true, now: during, calendar: utc)
+    try store.addBlockRule(reddit.target, now: during)
     #expect(try store.blockPolicy(now: during, calendar: utc).blocked.count == 4)
 
     try store.stop(now: during.addingTimeInterval(60))
-    try store.setBlockRule(reddit.id, enabled: false, now: during.addingTimeInterval(120), calendar: utc)
+    try disable(store, reddit.id)
     try startFocus(store, at: during.addingTimeInterval(180))
     // A disabled rule blocks nothing, so removing it isn't loosening.
     try store.removeBlockRule(reddit.id, now: during.addingTimeInterval(240), calendar: utc)
@@ -211,8 +249,8 @@ private func startFocus(_ store: Store, strict: Bool = false, at now: Date = mon
         try store.replaceFocusWindows(sunday.map(\.id), with: FocusHours(days: "sun", time: "0-24"), now: gap, calendar: utc)
     }
     #expect(try store.blockStatus().windows == before)
-    try store.setBlockRule(reddit.id, enabled: false, now: gap, calendar: utc)
-    #expect(try store.blockStatus().rules.first?.enabled == false)
+    try store.removeBlockRule(reddit.id, now: gap, calendar: utc)
+    #expect(try store.blockStatus().rules.isEmpty)
 
     let overnight = try Store(url: freshURL())
     try overnight.addFocusHours(FocusHours(days: "daily", time: "22-12"))

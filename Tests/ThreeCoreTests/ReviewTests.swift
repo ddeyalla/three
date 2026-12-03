@@ -11,7 +11,7 @@ private func reviewStore() throws -> Store {
     let task = try store.addTask(NewTask(title: "Draft", category: "Writing", blockMinutes: 30), source: .app)
     try store.startFocus(taskId: task.id)
     let before = try store.snapshot()
-    #expect(throws: ThreeError.self) { try store.pushToTomorrow(task.id) }
+    #expect(throws: ThreeError.self) { try store.carry(task.id, to: .dayAfterPlan) }
     let after = try store.snapshot()
     #expect(after.tasks.map(\.task) == before.tasks.map(\.task))
     #expect(after.sessions == before.sessions)
@@ -22,8 +22,8 @@ private func reviewStore() throws -> Store {
 @Test func carryingATaskTwiceCannotDuplicateIt() throws {
     let store = try reviewStore()
     let task = try store.addTask(NewTask(title: "Draft", category: "Writing", blockMinutes: 30), source: .app)
-    let copy = try store.pushToTomorrow(task.id)
-    #expect(try store.pushToTomorrow(task.id).id == copy.id)
+    let copy = try store.carry(task.id, to: .dayAfterPlan)
+    #expect(try store.carry(task.id, to: .dayAfterPlan).id == copy.id)
     #expect(try store.snapshot(for: .today.adding(days: 1)).tasks.map(\.id) == [copy.id])
 }
 
@@ -31,10 +31,15 @@ private func reviewStore() throws -> Store {
 func closedTasksCannotStartOrBeCarried(status: TaskStatus) throws {
     let store = try reviewStore()
     let task = try store.addTask(NewTask(title: "Draft", category: "Writing", blockMinutes: 30), source: .app)
-    try store.setTaskStatus(task.id, status)
+    if status == .carried {
+        // Only carrying sets carried now; this stands in for a row an older version left behind.
+        try store.db.write { try $0.execute(sql: "UPDATE task SET status = 'carried' WHERE id = ?", arguments: [task.id]) }
+    } else {
+        try store.setTaskStatus(task.id, status)
+    }
     #expect(throws: ThreeError.self) { try store.startFocus(taskId: task.id) }
     #expect(try store.snapshot().running == nil)
-    #expect(throws: ThreeError.self) { try store.pushToTomorrow(task.id) }
+    #expect(throws: ThreeError.self) { try store.carry(task.id, to: .dayAfterPlan) }
     #expect(try store.snapshot().tasks.first?.task.status == status)
 }
 
@@ -45,7 +50,7 @@ func closedTasksCannotStartOrBeCarried(status: TaskStatus) throws {
     let before = try store.snapshot()
     #expect(throws: ThreeError.self) {
         try store.finishFocus(outcome: .done, rating: .focused, note: "Keep this", markTaskDone: true,
-                              expectedSession: before.running, continuation: .task("removed-next-task"))
+                              expectedSession: before.running, then: .startTask("removed-next-task"))
     }
     let after = try store.snapshot()
     #expect(after.running == before.running)
@@ -85,7 +90,7 @@ func reflectionAndContinuationShareOneBoundary(takeBreak: Bool) throws {
     let session = try store.startFocus(taskId: first.id, now: at)
     let finish = at.addingTimeInterval(30 * 60)
     try store.finishFocus(outcome: .done, rating: .focused, note: "Finished", markTaskDone: true,
-                          expectedSession: session, continuation: takeBreak ? .break : .task(next.id), now: finish)
+                          expectedSession: session, then: takeBreak ? .takeBreak : .startTask(next.id), now: finish)
     let snapshot = try store.snapshot()
     #expect(snapshot.running?.kind == (takeBreak ? .break : .focus))
     #expect(snapshot.running?.taskId == (takeBreak ? nil : next.id))
@@ -96,7 +101,7 @@ func reflectionAndContinuationShareOneBoundary(takeBreak: Bool) throws {
     #expect(snapshot.tasks.first { $0.id == first.id }?.task.status == .done)
     #expect(throws: ThreeError.self) {
         try store.finishFocus(outcome: .stuck, rating: .scattered, note: nil, markTaskDone: false,
-                              expectedSession: session, continuation: .break, now: finish)
+                              expectedSession: session, then: .takeBreak, now: finish)
     }
     #expect(try store.snapshot().running == snapshot.running)
 }

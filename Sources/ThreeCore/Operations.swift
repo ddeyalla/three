@@ -51,9 +51,9 @@ public struct DaySnapshot: Sendable {
     /// When the snapshot was read; `focusedSeconds` counts the running session up to here.
     public var takenAt: Date
 
-    public var plannedMinutes: Int { tasks.filter { $0.task.status != .dropped && $0.task.status != .carried }.reduce(0) { $0 + $1.task.blockMinutes } }
+    public var plannedMinutes: Int { tasks.filter { $0.task.status.countsTowardPlan }.reduce(0) { $0 + $1.task.blockMinutes } }
     public var doneCount: Int { tasks.filter { $0.task.status == .done }.count }
-    public var activeTaskCount: Int { tasks.filter { $0.task.status != .dropped && $0.task.status != .carried }.count }
+    public var activeTaskCount: Int { tasks.filter { $0.task.status.countsTowardPlan }.count }
     public var nextTask: TaskRow? { tasks.first { $0.task.status.isOpen && $0.id != running?.taskId } }
 
     /// A task's focused time at `now`, counting the running session live.
@@ -64,6 +64,27 @@ public struct DaySnapshot: Sendable {
 
     public func focusSeconds(at now: Date) -> TimeInterval {
         sessions.filter { $0.kind == .focus }.reduce(0) { $0 + $1.elapsed(at: now) }
+    }
+}
+
+/// Where `Store.carry(_:to:)` puts accepted work.
+public enum CarryDestination: Equatable, Sendable {
+    /// An explicit later day.
+    case day(DayKey)
+    /// The day after the task's own plan day, even when that day has passed: MCP `carry_task` without a date,
+    /// and the app's "Push to tomorrow".
+    case dayAfterPlan
+    /// "Tomorrow" from where you stand: work from `today` or an earlier day goes to `today` + 1, never to a day
+    /// that has already passed; work planned after today moves to the day after its own. The CLI's `three tomorrow`.
+    case tomorrow(today: DayKey)
+
+    /// nil only for `dayAfterPlan` when the task has no plan day.
+    func resolved(sourceDay: DayKey?) -> DayKey? {
+        switch self {
+        case .day(let day): day
+        case .dayAfterPlan: sourceDay?.adding(days: 1)
+        case .tomorrow(let today): max(sourceDay ?? today, today).adding(days: 1)
+        }
     }
 }
 
@@ -92,36 +113,56 @@ public struct NewTask: Sendable {
 }
 
 extension Store {
+    /// Every Store write goes through here: one write transaction, then the cross-process change signal.
     @discardableResult
     func write<T>(_ body: (Database) throws -> T) throws -> T {
+        try write(signalIf: { _ in true }, body)
+    }
+
+    /// A write that reads the running timer. A pause past its limit at `now` is ended first, in its own committed
+    /// write, so the body sees rows as the settle left them and a body that throws can't roll the settle back.
+    @discardableResult
+    func write<T>(settlingAt now: Date, _ body: (Database) throws -> T) throws -> T {
+        try settleExpiredPause(now: now)
+        return try write(body)
+    }
+
+    /// A write that signals only when `changed` says its result changed something. Writes that run on a timer
+    /// (planning claims and notices, day close) use this, so an idle tick doesn't make the app reload.
+    @discardableResult
+    func write<T>(signalIf changed: (T) -> Bool, _ body: (Database) throws -> T) throws -> T {
         let result = try db.write(body)
-        ChangeSignal.post(databasePath: db.path)
+        if changed(result) { ChangeSignal.post(databasePath: db.path) }
         return result
     }
 
     // MARK: Reads
 
-    public func snapshot(for day: DayKey = .today) throws -> DaySnapshot {
-        try db.read { db in
-            let categories = try Category.filter(Column("deletedAt") == nil).order(Column("position")).fetchAll(db)
-            let plan = try DayPlan.filter(Column("day") == day && Column("deletedAt") == nil).fetchOne(db)
-            let tasks = try plan.map {
-                try FocusTask.filter(Column("dayPlanId") == $0.id && Column("deletedAt") == nil)
-                    .order(Column("position")).fetchAll(db)
-            } ?? []
-            let start = day.startDate, end = day.adding(days: 1).startDate
-            let sessions = try Session.filter(Column("startedAt") >= start && Column("startedAt") < end)
-                .order(Column("startedAt")).fetchAll(db)
-            let running = try Session.filter(Column("endedAt") == nil).fetchOne(db)
-            let now = Date()
-            let rows = try self.rows(for: tasks, db, now: now)
-            var runningTask = rows.first { $0.id == running?.taskId }
-            if runningTask == nil, let taskId = running?.taskId, let t = try FocusTask.fetchOne(db, key: taskId) {
-                runningTask = try self.rows(for: [t], db, now: now).first
-            }
-            return DaySnapshot(day: day, plan: plan, tasks: rows, sessions: sessions, running: running,
-                               runningTask: runningTask, categories: categories, preferences: try preferences(db), takenAt: now)
+    /// Settles an expired pause first, so the snapshot never shows a session that has already ended.
+    public func snapshot(for day: DayKey = .today, now: Date = Date()) throws -> DaySnapshot {
+        try settleExpiredPause(now: now)
+        return try db.read { try snapshot(for: day, now: now, $0) }
+    }
+
+    /// One day's snapshot inside a read; the caller has already settled an expired pause.
+    func snapshot(for day: DayKey, now: Date, _ db: Database) throws -> DaySnapshot {
+        let categories = try Category.filter(Column("deletedAt") == nil).order(Column("position")).fetchAll(db)
+        let plan = try DayPlan.filter(Column("day") == day && Column("deletedAt") == nil).fetchOne(db)
+        let tasks = try plan.map {
+            try FocusTask.filter(Column("dayPlanId") == $0.id && Column("deletedAt") == nil)
+                .order(Column("position")).fetchAll(db)
+        } ?? []
+        let start = day.startDate, end = day.adding(days: 1).startDate
+        let sessions = try Session.filter(Column("startedAt") >= start && Column("startedAt") < end)
+            .order(Column("startedAt")).fetchAll(db)
+        let running = try runningSession(db)
+        let rows = try self.rows(for: tasks, db, now: now)
+        var runningTask = rows.first { $0.id == running?.taskId }
+        if runningTask == nil, let taskId = running?.taskId, let t = try FocusTask.fetchOne(db, key: taskId) {
+            runningTask = try self.rows(for: [t], db, now: now).first
         }
+        return DaySnapshot(day: day, plan: plan, tasks: rows, sessions: sessions, running: running,
+                           runningTask: runningTask, categories: categories, preferences: try preferences(db), takenAt: now)
     }
 
     public func categories() throws -> [Category] {
@@ -138,12 +179,26 @@ extension Store {
         throw ThreeError.noSuchCategory(nameOrId)
     }
 
+    /// The day's live plan, created as a draft when there is none. `day` is unique, so a soft-deleted plan
+    /// (legacy or hand-edited databases only) is revived in place as a fresh, empty draft: its tasks stay
+    /// deleted with it, and its stale commitment goes, so the next commit records this plan's own. A day that
+    /// was closed keeps its frozen summary and stays closed.
     func planRow(_ day: DayKey, source: Source, _ db: Database) throws -> DayPlan {
-        if let p = try DayPlan.filter(Column("day") == day && Column("deletedAt") == nil).fetchOne(db) { return p }
+        let existing = try DayPlan.filter(Column("day") == day).fetchOne(db)
+        if let existing, existing.deletedAt == nil { return existing }
         let now = Date()
-        let p = DayPlan(id: UUID().uuidString, day: day, status: .draft, source: source,
+        let p = DayPlan(id: existing?.id ?? UUID().uuidString, day: day, status: .draft, source: source,
                         createdAt: now, committedAt: nil, updatedAt: now, deletedAt: nil)
-        try p.insert(db)
+        guard let deleted = existing?.deletedAt else {
+            try p.insert(db)
+            return p
+        }
+        if try String.fetchOne(db, sql: "SELECT planId FROM dayClose WHERE day = ?", arguments: [day]) != nil {
+            throw ThreeError.invalid("A closed day cannot be changed.")
+        }
+        try db.execute(sql: "UPDATE task SET deletedAt = ? WHERE dayPlanId = ? AND deletedAt IS NULL", arguments: [deleted, p.id])
+        try db.execute(sql: "DELETE FROM planCommitment WHERE planId = ?", arguments: [p.id])
+        try p.update(db)
         return p
     }
 
@@ -193,7 +248,9 @@ extension Store {
         let pattern = id.replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "%", with: "\\%").replacingOccurrences(of: "_", with: "\\_") + "%"
         return try db.read { db in
-            if let exact = try FocusTask.fetchOne(db, sql: "SELECT * FROM task WHERE deletedAt IS NULL AND upper(id) = ?", arguments: [id]) {
+            // Ids are stored uppercase, so the primary key finds a full id; upper(id) covers any that aren't.
+            if let exact = try FocusTask.fetchOne(db, sql: "SELECT * FROM task WHERE deletedAt IS NULL AND id = ?", arguments: [id])
+                ?? FocusTask.fetchOne(db, sql: "SELECT * FROM task WHERE deletedAt IS NULL AND upper(id) = ?", arguments: [id]) {
                 return try rows(for: [exact], db)[0]
             }
             let matches = try FocusTask.fetchAll(db, sql: "SELECT * FROM task WHERE deletedAt IS NULL AND upper(id) LIKE ? ESCAPE '\\' LIMIT 2",
@@ -244,7 +301,7 @@ extension Store {
     }
 
     func checkCap(_ dayTasks: [FocusTask]) throws {
-        guard dayTasks.filter({ $0.status != .dropped && $0.status != .carried }).count < Rules.maxTasks else {
+        guard dayTasks.filter(\.status.countsTowardPlan).count < Rules.maxTasks else {
             throw ThreeError.tooManyTasks
         }
     }
@@ -254,7 +311,9 @@ extension Store {
         try write { db in try insertTask(new, plan: planRow(day, source: source, db), source: source, db) }
     }
 
-    /// Replaces the day's untouched tasks with `tasks`. Tasks that already have focus time stay.
+    /// Replaces the day's untouched tasks with `tasks`. Untouched means still to do, never focused on and not
+    /// carried in. Everything else stays: worked, done, partial and dropped tasks, and accepted carry-over copies,
+    /// whose sources are already marked carried and can't be carried again.
     public func setPlan(_ tasks: [NewTask], day: DayKey, source: Source, commit: Bool) throws {
         try write { db in
             var plan = try planRow(day, source: source, db)
@@ -262,20 +321,32 @@ extension Store {
             guard commit || plan.status == .draft else {
                 throw ThreeError.invalid("A draft cannot replace a committed plan. Replan explicitly with commit=true.")
             }
-            let worked = Set(try String.fetchAll(db, sql: "SELECT DISTINCT taskId FROM session WHERE taskId IS NOT NULL"))
-            for var t in try liveTasks(plan.id, db) where !worked.contains(t.id) {
+            let live = try liveTasks(plan.id, db)
+            let candidates = live.filter { $0.status == .todo && $0.carriedFromTaskId == nil }.map(\.id)
+            let worked = candidates.isEmpty ? [] : Set(try String.fetchAll(db, sql: """
+                SELECT DISTINCT taskId FROM session WHERE taskId IN (\(databaseQuestionMarks(count: candidates.count)))
+                """, arguments: StatementArguments(candidates)))
+            var kept = 0
+            for var t in live {
+                guard t.status == .todo && !worked.contains(t.id) && t.carriedFromTaskId == nil else {
+                    if t.status.countsTowardPlan { kept += 1 }
+                    continue
+                }
                 t.deletedAt = Date(); t.updatedAt = Date()
                 try t.update(db)
             }
-            for new in tasks { _ = try insertTask(new, plan: plan, source: source, db) }
-            plan.source = source
-            plan.updatedAt = Date()
-            if commit {
-                try captureCommitment(plan, at: plan.updatedAt, db)
-                plan.status = .committed
-                plan.committedAt = plan.committedAt ?? plan.updatedAt
+            for new in tasks {
+                // Same check, same moment as before; only the message says the kept work is what fills the day.
+                do { _ = try insertTask(new, plan: plan, source: source, db) }
+                catch ThreeError.tooManyTasks where kept > 0 { throw ThreeError.replanFull(kept: kept) }
             }
-            try plan.update(db)
+            plan.source = source
+            if commit {
+                try commitPlan(&plan, at: Date(), db)
+            } else {
+                plan.updatedAt = Date()
+                try plan.update(db)
+            }
         }
     }
 
@@ -285,17 +356,28 @@ extension Store {
                 throw ThreeError.invalid("No plan for \(day).")
             }
             try requireEditable(plan)
-            try captureCommitment(plan, at: Date(), db)
-            plan.status = .committed
-            plan.committedAt = plan.committedAt ?? Date()
-            plan.updatedAt = Date()
-            try plan.update(db)
+            try commitPlan(&plan, at: Date(), db)
         }
     }
 
+    /// The one "commit a plan" transition: freeze the commitment snapshot (drafts only), mark the plan committed and
+    /// stamp when. An existing `committedAt` (a legacy date merge can leave one on a draft) is kept, unless
+    /// `restamp` is set: starting focus on a draft has always stamped the moment work began.
+    func commitPlan(_ plan: inout DayPlan, at now: Date, restamp: Bool = false, _ db: Database) throws {
+        try captureCommitment(plan, at: now, db)
+        plan.status = .committed
+        plan.committedAt = restamp ? now : plan.committedAt ?? now
+        plan.updatedAt = now
+        try plan.update(db)
+    }
+
+    /// `sessionNote` lands on the task's running focus block when this status change ends it. A note with no such
+    /// block to land on is refused, with nothing changed, rather than dropped.
     public func updateTask(_ id: String, title: String? = nil, category: String? = nil,
-                           blockMinutes: Int? = nil, status: TaskStatus? = nil, notes: String? = nil) throws {
-        try write { db in
+                           blockMinutes: Int? = nil, status: TaskStatus? = nil, notes: String? = nil,
+                           sessionNote: String? = nil) throws {
+        let now = Date()
+        try write(settlingAt: now) { db in
             var t = try editableTask(id, db)
             if let title {
                 let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -308,26 +390,33 @@ extension Store {
                 t.blockMinutes = blockMinutes
             }
             if let status {
-                guard t.status != .carried || status == .carried else {
+                guard t.status != .carried else {
                     throw ThreeError.invalid("That task already moved to another day.")
+                }
+                // Carried means an accepted copy exists on a later day; only carrying creates one.
+                guard status != .carried else {
+                    throw ThreeError.invalid("Carry the task to a later day instead of setting it to carried.")
                 }
                 if status == .active, try runningSession(db)?.taskId != id {
                     throw ThreeError.invalid("Start focus to activate a task.")
                 }
-                if let planId = t.dayPlanId, (t.status == .dropped || t.status == .carried),
-                   status != .dropped && status != .carried {
+                if let planId = t.dayPlanId, !t.status.countsTowardPlan, status.countsTowardPlan {
                     try checkCap(liveTasks(planId, db))
                 }
                 t.status = status
+                if status.isOpen { try clearDismissal(id, db) }
             }
             if let notes { t.notes = notes }
-            t.updatedAt = Date()
+            t.updatedAt = now
             try t.update(db)
             if let status { try setDone(id, status == .done, at: t.updatedAt, db) }
             // A closed task can't keep a timer running: done ends its block as done, otherwise as stopped.
             if let status, !status.isOpen, var s = try runningSession(db), s.taskId == id {
                 if status == .done { s.outcome = .done }
-                try end(&s, reason: status == .done ? .completed : .stopped, at: Date(), db)
+                if let sessionNote, !sessionNote.isEmpty { s.note = sessionNote }
+                try end(&s, reason: status == .done ? .completed : .stopped, at: now, db)
+            } else if let sessionNote, !sessionNote.isEmpty {
+                throw ThreeError.invalid("This task has no running block for the note. Leave out the note to change only its status.")
             }
         }
     }
@@ -348,23 +437,74 @@ extension Store {
     }
 
     public func removeTask(_ id: String) throws {
-        try write { db in
+        let now = Date()
+        try write(settlingAt: now) { db in
             var t = try editableTask(id, db)
             guard t.status != .carried else {
                 throw ThreeError.invalid("That task already moved to another day.")
             }
             let worked = try Session.filter(Column("taskId") == id).fetchCount(db) > 0
-            if var s = try runningSession(db), s.taskId == id { try end(&s, reason: .stopped, at: Date(), db) }
-            if worked { t.status = .dropped } else { t.deletedAt = Date() }
-            t.updatedAt = Date()
+            if var s = try runningSession(db), s.taskId == id { try end(&s, reason: .stopped, at: now, db) }
+            if worked { t.status = .dropped } else { t.deletedAt = now }
+            t.updatedAt = now
             try t.update(db)
         }
     }
 
     // MARK: Timer
 
+    /// The running timer, if any. Every "what is running" read goes through here, so the rule for which session
+    /// counts as running lives in one place. It sees the database as the last settle left it: public reads call
+    /// `settleExpiredPause(now:)` first, and writes use `write(settlingAt:)` or settle before reading anything else
+    /// in their own transaction (day close, recovery), so a pause past its limit has ended.
     func runningSession(_ db: Database) throws -> Session? {
         try Session.filter(Column("endedAt") == nil).fetchOne(db)
+    }
+
+    /// Ends a pause past its limit the way `stop` ends a session: stopped, no reflection, an active task left
+    /// partial. It takes effect at the limit, not when someone notices, with the paused time counted up to then.
+    /// The change is signalled on commit even when the surrounding write would not signal, such as an idle day close.
+    @discardableResult
+    func settleExpiredPause(_ db: Database, now: Date) throws -> Bool {
+        guard var s = try runningSession(db), let pausedAt = s.pausedAt, s.pauseHasExpired(at: now) else { return false }
+        let limit = pausedAt.addingTimeInterval(Session.pauseLimit)
+        // Recovery is tracked at the moment of noticing, which is never before a gap's last observation. The pause
+        // is whole minutes, so no rounding credit applies.
+        try trackRecoverySession(s, at: now, db)
+        s.pausedSeconds += Int(Session.pauseLimit)
+        s.pausedAt = nil
+        s.endedAt = limit
+        s.endReason = .stopped
+        s.updatedAt = limit
+        try s.update(db)
+        try leaveTaskPartial(s, at: limit, db)
+        let path = self.db.path
+        db.afterNextTransaction(onCommit: { _ in ChangeSignal.post(databasePath: path) })
+        return true
+    }
+
+    /// Persists the end of a pause past its limit, if there is one. Reads first, so it opens no write transaction
+    /// when nothing has expired. Every public read that reports the timer calls this, so the CLI, MCP, the browser
+    /// host, day close and the app all see the same ended session whether or not the app is open.
+    @discardableResult
+    public func settleExpiredPause(now: Date = Date()) throws -> Bool {
+        let due = try db.read { try runningSession($0)?.pauseHasExpired(at: now) ?? false }
+        guard due else { return false }
+        return try db.write { try settleExpiredPause($0, now: now) }
+    }
+
+    /// `settleExpiredPause(now:)` for async readers, off the caller's thread.
+    func settleExpiredPauseInBackground(now: Date) async throws {
+        let due = try await db.read { try self.runningSession($0)?.pauseHasExpired(at: now) ?? false }
+        if due { _ = try await db.write { try self.settleExpiredPause($0, now: now) } }
+    }
+
+    /// What `stop` does to the task: a block stopped while its task was active leaves it partial.
+    private func leaveTaskPartial(_ s: Session, at now: Date, _ db: Database) throws {
+        if let taskId = s.taskId, var t = try FocusTask.fetchOne(db, key: taskId), t.status == .active {
+            t.status = .partial; t.updatedAt = now
+            try t.update(db)
+        }
     }
 
     private func end(_ s: inout Session, reason: EndReason, at now: Date, _ db: Database) throws {
@@ -383,7 +523,7 @@ extension Store {
     /// A running break is ended first; a running focus session is an error.
     @discardableResult
     public func startFocus(taskId: String? = nil, minutes: Int? = nil, now: Date = Date()) throws -> Session {
-        try write { try startFocus(taskId: taskId, minutes: minutes, now: now, $0) }
+        try write(settlingAt: now) { try startFocus(taskId: taskId, minutes: minutes, now: now, $0) }
     }
 
     @discardableResult
@@ -420,60 +560,37 @@ extension Store {
         try task.update(db)
         // Starting work on a draft is the commitment.
         if let planId = task.dayPlanId, var plan = try DayPlan.fetchOne(db, key: planId), plan.status == .draft {
-            try captureCommitment(plan, at: now, db)
-            plan.status = .committed
-            plan.committedAt = now
-            plan.updatedAt = now
-            try plan.update(db)
+            try commitPlan(&plan, at: now, restamp: true, db)
         }
         return s
     }
 
-    /// Moves an open task to tomorrow's plan; today keeps it as `carried`.
+    /// Accepts unfinished work onto a later day without moving its focus history: the source becomes
+    /// `carried` and a copy with its steps and tags joins the destination. Repeating the same carry returns
+    /// the same copy. The destination is resolved in the same transaction as the carry.
     @discardableResult
-    public func pushToTomorrow(_ id: String, now: Date = Date()) throws -> FocusTask {
-        try carry(id, to: nil, now: now)
-    }
-
-    /// "Tomorrow" from where you stand: work from today or an earlier day goes to `today` + 1, never to a
-    /// day that has already passed. Work planned after today moves to the day after its own.
-    @discardableResult
-    public func carryForward(_ id: String, today: DayKey = .today, now: Date = Date()) throws -> FocusTask {
-        let source = try db.read { db in
-            try DayKey.fetchOne(db, sql: "SELECT day FROM dayPlan JOIN task ON task.dayPlanId = dayPlan.id WHERE task.id = ?", arguments: [id])
-        }
-        return try carry(id, to: max(source ?? today, today).adding(days: 1), now: now)
-    }
-
-    /// Accepts unfinished work onto a later day without moving its focus history.
-    @discardableResult
-    public func carryTask(_ id: String, to day: DayKey, now: Date = Date()) throws -> FocusTask {
-        try carry(id, to: day, now: now)
-    }
-
-    private func carry(_ id: String, to day: DayKey?, now: Date) throws -> FocusTask {
-        try write { db in
+    public func carry(_ id: String, to destination: CarryDestination, now: Date = Date()) throws -> FocusTask {
+        try write(settlingAt: now) { db in
             if let decision = try CarryDecision.fetchOne(db, key: id) {
                 guard decision.decision == .accepted, let copyId = decision.copyTaskId,
                       let copy = try FocusTask.fetchOne(db, key: copyId) else {
                     throw ThreeError.invalid("That work has already been dismissed.")
                 }
-                let destination: DayKey
-                if let day {
-                    destination = day
-                } else {
-                    guard let sourceDay = try DayKey.fetchOne(db, sql: "SELECT day FROM dayPlan JOIN task ON task.dayPlanId = dayPlan.id WHERE task.id = ?", arguments: [id]) else {
-                        throw ThreeError.noSuchTask(id)
-                    }
-                    destination = sourceDay.adding(days: 1)
+                // A removed copy isn't a successful carry. Its lineage still holds the source, so refuse.
+                guard copy.deletedAt == nil else {
+                    let day = decision.destinationDay.map { " on \($0)" } ?? ""
+                    throw ThreeError.invalid("That work was carried\(day), but its copy there was removed.")
                 }
-                if decision.destinationDay != destination {
+                // The source's day, even if that plan was deleted since.
+                let sourceDay = try DayKey.fetchOne(db, sql: "SELECT day FROM dayPlan JOIN task ON task.dayPlanId = dayPlan.id WHERE task.id = ?", arguments: [id])
+                guard let day = destination.resolved(sourceDay: sourceDay) else { throw ThreeError.noSuchTask(id) }
+                if decision.destinationDay != day {
                     throw ThreeError.invalid("That work has already been accepted onto another day.")
                 }
                 return copy
             }
-            var (t, plan) = try carrySource(id, db)
-            let destination = day ?? plan.day.adding(days: 1)
+            var (t, plan) = try carrySource(id, now: now, db)
+            guard let destination = destination.resolved(sourceDay: plan.day) else { throw ThreeError.noSuchTask(id) }
             guard destination > plan.day else { throw ThreeError.invalid("Carry unfinished work to a later day.") }
             let target = try planRow(destination, source: .app, db)
             try requireEditable(target)
@@ -510,14 +627,14 @@ extension Store {
             s.kind == .break && !s.isPaused && s.remaining(at: now) <= 0 ? s : nil
         }
         guard due != nil else { return }
-        try write { db in
+        try write(settlingAt: now) { db in
             guard var s = try runningSession(db), s.kind == .break, !s.isPaused, s.remaining(at: now) <= 0 else { return }
             try end(&s, reason: .completed, at: min(now, s.plannedEnd), db)
         }
     }
 
     public func pause(expectedSessionID: String? = nil, now: Date = Date()) throws {
-        try write { db in
+        try write(settlingAt: now) { db in
             guard var s = try runningSession(db) else { throw ThreeError.noRunningSession }
             if let expectedSessionID, s.id != expectedSessionID {
                 throw ThreeError.invalid("This timer changed. Use the current session's controls.")
@@ -530,7 +647,7 @@ extension Store {
     }
 
     public func resume(expectedSessionID: String? = nil, now: Date = Date()) throws {
-        try write { db in
+        try write(settlingAt: now) { db in
             guard var s = try runningSession(db) else { throw ThreeError.noRunningSession }
             if let expectedSessionID, s.id != expectedSessionID {
                 throw ThreeError.invalid("This timer changed. Use the current session's controls.")
@@ -545,7 +662,7 @@ extension Store {
 
     public func extend(minutes: Int, expectedSession: Session? = nil, now: Date = Date()) throws {
         guard (1...480).contains(minutes) else { throw ThreeError.invalid("Add 1 to 480 minutes.") }
-        try write { db in
+        try write(settlingAt: now) { db in
             guard var s = try runningSession(db) else { throw ThreeError.noRunningSession }
             try trackRecoverySession(s, at: now, db)
             if let expectedSession, !ReflectionPrompt(session: expectedSession, openedAt: now).matches(s) {
@@ -561,44 +678,30 @@ extension Store {
 
     /// Ends whatever is running without a reflection.
     public func stop(now: Date = Date()) throws {
-        try write { db in
+        try write(settlingAt: now) { db in
             guard var s = try runningSession(db) else { throw ThreeError.noRunningSession }
             try end(&s, reason: .stopped, at: now, db)
-            if let taskId = s.taskId, var t = try FocusTask.fetchOne(db, key: taskId), t.status == .active {
-                t.status = .partial; t.updatedAt = now
-                try t.update(db)
-            }
+            try leaveTaskPartial(s, at: now, db)
         }
     }
 
-    /// Ends the running focus session with the reflection answers.
+    /// Ends the running focus session with the reflection answers, then does what `ending` says and records the
+    /// break choice it implies. `breakMinutes` is the break a caller showed; nil takes the suggestion at `now`.
     public func finishFocus(outcome: Outcome, rating: FocusRating, note: String?, markTaskDone: Bool,
-                            expectedSession: Session? = nil, continuation: FocusContinuation = .stop,
-                            breakDecision: BreakDecision? = nil,
-                            now: Date = Date()) throws {
-        try write { db in
+                            expectedSession: Session? = nil, then ending: FocusEnding = .stop,
+                            breakMinutes: Int? = nil, now: Date = Date()) throws {
+        try write(settlingAt: now) { db in
             guard var s = try runningSession(db), s.kind == .focus else { throw ThreeError.noRunningSession }
             if let expectedSession, !ReflectionPrompt(session: expectedSession, openedAt: now).matches(s) {
                 throw ThreeError.invalid("This focus block changed. Open its reflection again.")
             }
             try finishFocus(&s, outcome: outcome, rating: rating, note: note, markTaskDone: markTaskDone, now: now, db)
-            switch continuation {
-            case .stop: break
-            case .break: try startBreak(minutes: nil, now: now, db)
-            case .task(let id): try startFocus(taskId: id, now: now, db)
+            switch ending {
+            case .stop, .stopSkippingBreak: break
+            case .takeBreak: try startBreak(minutes: breakMinutes, now: now, db)
+            case .startTask(let id): try startFocus(taskId: id, now: now, db)
             }
-            let decision: BreakDecision? = switch continuation {
-            case .break: .taken
-            case .task: .skipped
-            case .stop: breakDecision
-            }
-            if case .stop = continuation, breakDecision == .taken {
-                throw ThreeError.invalid("Start a break to record it as taken.")
-            }
-            if let breakDecision, let decision, breakDecision != decision {
-                throw ThreeError.invalid("The break decision does not match the continuation.")
-            }
-            if let decision {
+            if let decision = ending.breakDecision {
                 try RecordedBreakDecision(sessionId: s.id, decision: decision, decidedAt: now).insert(db)
             }
         }
@@ -624,8 +727,8 @@ extension Store {
                        arguments: [done, now, id])
     }
 
-    public func setTaskStatus(_ id: String, _ status: TaskStatus) throws {
-        try updateTask(id, status: status)
+    public func setTaskStatus(_ id: String, _ status: TaskStatus, sessionNote: String? = nil) throws {
+        try updateTask(id, status: status, sessionNote: sessionNote)
     }
 
     /// 5 minutes normally; 15 once you've focused ~100 minutes since the last long break.
@@ -644,7 +747,7 @@ extension Store {
 
     @discardableResult
     public func startBreak(minutes: Int? = nil, now: Date = Date()) throws -> Session {
-        try write { try startBreak(minutes: minutes, now: now, $0) }
+        try write(settlingAt: now) { try startBreak(minutes: minutes, now: now, $0) }
     }
 
     @discardableResult

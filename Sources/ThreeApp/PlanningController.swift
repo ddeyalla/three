@@ -16,6 +16,7 @@ final class PlanningController {
     @ObservationIgnored private var command: PlanningSupervisor?
     @ObservationIgnored private let helper: URL
     @ObservationIgnored private var lastCheck: Date?
+    @ObservationIgnored private var lastPoll: Date?
     @ObservationIgnored private var shuttingDown = false
     @ObservationIgnored private var cancellationRequested = false
     @ObservationIgnored private var testRequested = false
@@ -52,7 +53,10 @@ final class PlanningController {
             }
             return
         }
-        if !test, let lastCheck, now >= lastCheck, now.timeIntervalSince(lastCheck) < 1 { return }
+        if !test {
+            guard scheduledWorkPossible(at: now) else { return }
+            if let lastCheck, now >= lastCheck, now.timeIntervalSince(lastCheck) < 1 { return }
+        }
         lastCheck = now
         checking = test
         cancellationRequested = false
@@ -90,12 +94,35 @@ final class PlanningController {
                     }
                     refresh()
                 }
-                if let notice = try store.takePlanningNotice(day: .today) { deliverNotice(notice) }
+                if let notice = try store.takePlanningNotice(day: .today) {
+                    deliverNotice(notice)
+                    refresh()
+                }
             } catch {
                 self.error = error.localizedDescription
                 refresh()
             }
         }
+    }
+
+    /// How often the app's 1 Hz tick may run a scheduled check. Data changes still check at once through `reload`.
+    static let pollInterval: TimeInterval = 30
+
+    /// The tick's scheduled check. Each check opens write transactions, so it runs at most every `pollInterval`.
+    func poll(now: Date) {
+        if let lastPoll, now >= lastPoll, now.timeIntervalSince(lastPoll) < Self.pollInterval { return }
+        lastPoll = now
+        check(now: now)
+    }
+
+    /// Whether a scheduled check could do anything, from cached state only: admit today's run, recover a
+    /// running one, or claim today's notice. Over-approximates; `refresh` keeps the cache current.
+    private func scheduledWorkPossible(at now: Date) -> Bool {
+        guard let lastRun else { return settings.enabled }
+        if lastRun.status == .running { return true }
+        // A day admits one scheduled run, so once today's has run only its notice can be left to deliver.
+        if lastRun.day != DayKey(now) { return settings.enabled }
+        return lastRun.status != .skipped && lastRun.notifiedAt == nil
     }
 
     func cancel() {

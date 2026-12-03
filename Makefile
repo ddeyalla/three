@@ -7,6 +7,8 @@ test:
 	./scripts/lint-design.sh
 	./scripts/swift.sh test
 	node --test 'Extensions/tests/*.test.mjs'
+	./scripts/swift.sh build --product three
+	node scripts/native-host-check.mjs "$$(./scripts/swift.sh build --product three --show-bin-path)/three"
 
 run: build
 	-pkill -x ThreeApp

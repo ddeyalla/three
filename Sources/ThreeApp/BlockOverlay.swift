@@ -16,7 +16,13 @@ final class BlockOverlayController: NSObject, NSWindowDelegate {
 
     enum Mode { case blocked, unblock }
 
-    private unowned let model: AppModel
+    private let store: Store
+    /// The panel's view, with the app's environment. Set once by AppModel.
+    var content: (Subject, Mode, BlockOverlayController) -> AnyView = { _, _, _ in AnyView(EmptyView()) }
+    /// Brings back the app the person was working in.
+    var returnToWork: () -> Void = {}
+    /// Called after a rule was opened for five minutes and the panel closed.
+    var granted: (BlockRule) -> Void = { _ in }
     private var panel: OverlayPanel?
     private(set) var subject: Subject?
     /// What the panel shows now; Unblock… switches it inside the view.
@@ -26,7 +32,7 @@ final class BlockOverlayController: NSObject, NSWindowDelegate {
     private var pending: (id: UUID, subject: Subject, mode: Mode)?
     private var returnsToWorkApp = true
 
-    init(model: AppModel) { self.model = model }
+    init(store: Store) { self.store = store }
 
     var isVisible: Bool { panel?.isVisible == true }
 
@@ -68,7 +74,7 @@ final class BlockOverlayController: NSObject, NSWindowDelegate {
     private func showPending() {
         guard let pending else { return }
         self.pending = nil
-        guard let policy = try? model.store.blockPolicy(),
+        guard let policy = try? store.blockPolicy(),
               policy.blocked.contains(where: { $0.id == pending.subject.rule.id }) else { return }
         show(pending.subject, mode: pending.mode)
     }
@@ -81,7 +87,7 @@ final class BlockOverlayController: NSObject, NSWindowDelegate {
 
     func backToWork() {
         dismiss()
-        if returnsToWorkApp { model.appBlocker.returnToWork() }
+        if returnsToWorkApp { returnToWork() }
     }
 
     func dismiss() {
@@ -94,13 +100,12 @@ final class BlockOverlayController: NSObject, NSWindowDelegate {
     func grant(reason: String) -> String? {
         guard let subject else { return nil }
         do {
-            _ = try model.store.requestBlockException(ruleId: subject.rule.id, reason: reason)
+            _ = try store.requestBlockException(ruleId: subject.rule.id, reason: reason)
         } catch {
             return error.localizedDescription
         }
         dismiss()
-        model.refreshBlocking()
-        if subject.rule.bundleID != nil { model.appBlocker.release(subject.rule) }
+        granted(subject.rule)
         return nil
     }
 
@@ -110,11 +115,7 @@ final class BlockOverlayController: NSObject, NSWindowDelegate {
         let wasVisible = panel.isVisible
         self.subject = subject
         self.mode = mode
-        let host = NSHostingView(rootView: BlockOverlayView(subject: subject, mode: mode, controller: self).environment(model))
-        host.wantsLayer = true
-        host.layer?.cornerRadius = Radius.panel
-        host.layer?.cornerCurve = .continuous
-        host.layer?.masksToBounds = true
+        let host = GlassPanel.host(content(subject, mode, self))
         panel.contentView = host
         let size = host.fittingSize
         if wasVisible {
@@ -124,15 +125,7 @@ final class BlockOverlayController: NSObject, NSWindowDelegate {
             let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
             guard let area = screen?.visibleFrame else { return }
             let target = NSPoint(x: area.midX - size.width / 2, y: area.midY - size.height / 2 + area.height / 8)
-            let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-            panel.setFrame(NSRect(origin: NSPoint(x: target.x, y: target.y - (reduceMotion ? 0 : 10)), size: size), display: false)
-            panel.alphaValue = 0
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.24
-                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1)
-                panel.animator().alphaValue = 1
-                panel.animator().setFrameOrigin(target)
-            }
+            GlassPanel.rise(panel, to: target, size: size)
         }
         // The person just tried to open this app, or chose Unblock, so the keyboard belongs here. A nonactivating key
         // panel hears no keys until Three asks to be active; the main window stays behind the app in front.
@@ -157,15 +150,8 @@ final class BlockOverlayController: NSObject, NSWindowDelegate {
     }
 
     private func makePanel() -> OverlayPanel {
-        let panel = OverlayPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.level = .floating
-        panel.title = "Blocked"
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.isMovableByWindowBackground = true
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        panel.hidesOnDeactivate = false
+        let panel = OverlayPanel()
+        GlassPanel.configure(panel, title: "Blocked")
         panel.delegate = self
         panel.onCancel = { [weak self] in self?.backToWork() }
         return panel
@@ -312,12 +298,7 @@ struct BlockOverlayView: View {
                     .font(Typo.meta)
                     .foregroundStyle(.secondary)
             }
-            if let error {
-                HStack(alignment: .firstTextBaseline, spacing: Space.sm) {
-                    Image(systemName: "exclamationmark.circle.fill").foregroundStyle(Theme.overrun)
-                    Text(error).fixedSize(horizontal: false, vertical: true)
-                }
-            }
+            if let error { ProblemRow(error) }
             HStack(spacing: Space.sm) {
                 TimelineView(.periodic(from: .now, by: 1)) { _ in
                     unblockButton

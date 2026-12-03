@@ -52,9 +52,10 @@ struct MCPCommand: AsyncParsableCommand {
 }
 
 private func planDayGuideURL() -> URL? {
-    let executableDirectory = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().deletingLastPathComponent()
+    // The real executable, not argv[0]: run through PATH, argv[0] is just "three" and resolves against the cwd.
+    let executableDirectory = Bundle.main.executableURL?.resolvingSymlinksInPath().deletingLastPathComponent()
     let directories = [Bundle.main.resourceURL, Bundle.main.bundleURL, executableDirectory,
-                       executableDirectory.deletingLastPathComponent().appendingPathComponent("Resources")].compactMap { $0 }
+                       executableDirectory?.deletingLastPathComponent().appendingPathComponent("Resources")].compactMap { $0 }
     for directory in directories {
         if let bundle = Bundle(url: directory.appendingPathComponent("Three_ThreeCLI.bundle")),
            let url = bundle.url(forResource: "PlanDay", withExtension: "md") { return url }
@@ -89,97 +90,205 @@ private enum MCPTool: String, CaseIterable {
     case getDayClose = "get_day_close", closeDay = "close_day", dismissCarry = "dismiss_carry"
     case getBlockStatus = "get_block_status", addBlockRule = "add_block_rule", setTaskStrict = "set_task_strict"
 
-    var definition: Tool {
-        let text: String
-        let fields: [String: Value]
-        let required: [String]
-        let readOnly: Bool
+    private var spec: (text: String, fields: [Field.Property], required: [String], readOnly: Bool) {
         switch self {
         case .getToday:
-            (text, fields, required, readOnly) = ("Read today's plan, task details, sources and sessions. Calendar and free time are unsupported.", [:], [], true)
+            ("Read today's plan, task details, sources and sessions. Calendar and free time are unsupported.", [], [], true)
         case .getDay:
-            (text, fields, required, readOnly) = ("Read a local day's plan and sessions.", ["date": dateField], ["date"], true)
+            ("Read a local day's plan and sessions.", [("date", .date)], ["date"], true)
         case .planDay:
-            (text, fields, required, readOnly) = ("Replace untouched tasks in a draft. Defaults to commit=false for human review. Committed days require explicit commit=true replanning. Closed days are immutable. Worked tasks remain and count toward five. Warns above three.", ["date": dateField, "tasks": .object(["type": "array", "items": taskSchema, "maxItems": 5]), "commit": .object(["type": "boolean", "default": false])], ["date", "tasks"], false)
+            ("Replace untouched tasks in a draft. Defaults to commit=false for human review. Committed days require explicit commit=true replanning. Closed days are immutable. Untouched means todo, never focused and not carried in. Worked, done, partial, dropped and carried tasks and accepted carry-over copies remain; all but dropped and carried count toward five. Do not re-add carried work. Warns above three.", [("date", .date), ("tasks", .array(of: .task, maxItems: Rules.maxTasks)), ("commit", .boolean(default: false))], ["date", "tasks"], false)
         case .commitDay:
-            (text, fields, required, readOnly) = ("Commit a draft only on the person's request. No calendar events are written before v0.5.", ["date": dateField], ["date"], false)
+            ("Commit a draft only on the person's request. No calendar events are written before v0.5.", [("date", .date)], ["date"], false)
         case .addTask:
-            (text, fields, required, readOnly) = ("Add a task to a day. Uses source=mcp and enforces five tasks.", taskFields.merging(["date": dateField]) { $1 }, ["date", "title", "category", "block_minutes"], false)
+            ("Add a task to a day. Uses source=mcp and enforces five tasks.", Field.taskProperties + [("date", .date)], ["date", "title", "category", "block_minutes"], false)
         case .updateTask:
-            (text, fields, required, readOnly) = ("Edit supported fields on a live task. Use separate tools for status, ordering, scheduling and strictness.", ["id": idField, "title": stringField, "category": stringField, "block_minutes": blockField, "notes": stringField], ["id"], false)
+            ("Edit supported fields on a live task. Use separate tools for status, ordering, scheduling and strictness.", [("id", .id), ("title", .string()), ("category", .string()), ("block_minutes", .blockMinutes), ("notes", .string())], ["id"], false)
         case .removeTask:
-            (text, fields, required, readOnly) = ("Remove an untouched task or drop a worked task, preserving focus history. Ends its running session.", ["id": idField], ["id"], false)
+            ("Remove an untouched task or drop a worked task, preserving focus history. Ends its running session.", [("id", .id)], ["id"], false)
         case .moveTask:
-            (text, fields, required, readOnly) = ("Move a task within its plan using a zero-based index. Indices beyond the list append.", ["id": idField, "index": .object(["type": "integer", "minimum": 0])], ["id", "index"], false)
+            ("Move a task within its plan using a zero-based index. Indices beyond the list append.", [("id", .id), ("index", .integer(minimum: 0))], ["id", "index"], false)
         case .setTaskStatus:
-            (text, fields, required, readOnly) = ("Set todo, done, partial, dropped or carried, with optional task notes. Active requires start_focus. Carried is terminal; carry_task also copies to tomorrow. Closed days and deleted tasks cannot reopen.", ["id": idField, "status": .object(["type": "string", "enum": ["todo", "done", "partial", "dropped", "carried"]]), "note": stringField], ["id", "status"], false)
+            ("Set todo, done, partial or dropped, with optional task notes. Active requires start_focus. To move work to a later day use carry_task, which marks the original carried and creates its copy. Closed days and deleted tasks cannot reopen.", [("id", .id), ("status", .oneOf(StatusInput.settable)), ("note", .string())], ["id", "status"], false)
         case .carryTask:
-            (text, fields, required, readOnly) = ("Accept open work onto a later date, defaulting to its plan's next day. Copies metadata, steps and tags with lineage and preserves source sessions. Closed sources are allowed. Repeats return the same copy. Refuses pending reflections, running tasks and full or closed destinations.", ["id": idField, "date": dateField], ["id"], false)
+            ("Accept open work onto a later date, defaulting to its plan's next day. Copies metadata, steps and tags with lineage and preserves source sessions. Closed sources are allowed. Repeats return the same copy. Refuses pending reflections, running tasks and full or closed destinations.", [("id", .id), ("date", .date)], ["id"], false)
         case .dismissCarry:
-            (text, fields, required, readOnly) = ("Dismiss unfinished planned work, including a closed source, without creating another task. Durable and safe to repeat. Conflicts with prior acceptance.", ["id": idField], ["id"], false)
+            ("Dismiss unfinished planned work, including a closed source, without creating another task. Durable and safe to repeat. Conflicts with prior acceptance.", [("id", .id)], ["id"], false)
         case .getDayClose:
-            (text, fields, required, readOnly) = ("Read the frozen day-close summary, or null when none was saved. Includes original outcomes, commitment evidence, focus and known break decisions. Does not close a day.", ["date": dateField], ["date"], true)
+            ("Read the frozen day-close summary, or null when none was saved. Includes original outcomes, commitment evidence, focus and known break decisions. Does not close a day.", [("date", .date)], ["date"], true)
         case .closeDay:
-            (text, fields, required, readOnly) = ("Check and close an eligible committed day. Defers active focus, reflection and recovery. Repeats return the saved summary. Never creates tomorrow's tasks or changes a timer.", ["date": dateField], ["date"], false)
+            ("Check and close an eligible committed day. Defers active focus, reflection and recovery. Repeats return the saved summary. Never creates tomorrow's tasks or changes a timer.", [("date", .date)], ["date"], false)
         case .scheduleTask:
-            (text, fields, required, readOnly) = ("Move a task to a day, or to the inbox with date=inbox. Refuses running, deleted and carried tasks and closed days.", ["id": idField, "date": .object(["type": "string", "description": "today, tomorrow, yesterday, yyyy-MM-dd, or inbox"])], ["id", "date"], false)
+            ("Move a task to a day, or to the inbox with date=inbox. Refuses running, deleted and carried tasks and closed days.", [("id", .id), ("date", .string(description: "today, tomorrow, yesterday, yyyy-MM-dd, or inbox"))], ["id", "date"], false)
         case .listCategories:
-            (text, fields, required, readOnly) = ("Read categories, including archived ones.", [:], [], true)
+            ("Read categories, including archived ones.", [], [], true)
         case .upsertCategory:
-            (text, fields, required, readOnly) = ("Create with name and color_hex. Update an existing category by exact id, including archive state. Omitting id always creates.", ["id": idField, "name": stringField, "color_hex": .object(["type": "string", "pattern": "^#[0-9A-Fa-f]{6}$"]), "archived": boolField], [], false)
+            ("Create with name and color_hex. Update an existing category by exact id, including archive state. Omitting id always creates.", [("id", .id), ("name", .string()), ("color_hex", .string(pattern: "^#[0-9A-Fa-f]{6}$")), ("archived", .boolean())], [], false)
         case .startFocus:
-            (text, fields, required, readOnly) = ("Start focus on an exact task id, or the next open task today. Commits a draft and ends a running break. Refuses a second focus timer. Launches Three outside scratch databases.", ["task_id": idField, "minutes": integerField(1, 480)], [], false)
+            ("Start focus on an exact task id, or the next open task today. Commits a draft and ends a running break. Refuses a second focus timer. Launches Three outside scratch databases.", [("task_id", .id), ("minutes", .integer(1...480))], [], false)
         case .pause, .resume, .stop:
-            (text, fields, required, readOnly) = ("\(rawValue.capitalized) the running timer. Stop leaves a focused task partial. Fails when nothing runs.", [:], [], false)
+            ("\(rawValue.capitalized) the running timer. Stop leaves a focused task partial. Fails when nothing runs.", [], [], false)
         case .extend:
-            (text, fields, required, readOnly) = ("Add minutes to the running timer. Overruns extend from now.", ["minutes": integerField(1, 480)], ["minutes"], false)
+            ("Add minutes to the running timer. Overruns extend from now.", [("minutes", .integer(1...480))], ["minutes"], false)
         case .startBreak:
-            (text, fields, required, readOnly) = ("Start a break using Store defaults or explicit minutes. Refuses a running focus session.", ["minutes": integerField(1, 120)], [], false)
+            ("Start a break using Store defaults or explicit minutes. Refuses a running focus session.", [("minutes", .integer(1...120))], [], false)
         case .finishFocus:
-            (text, fields, required, readOnly) = ("Finish the current focus session with reflection. Does not start another session.", ["outcome": .object(["type": "string", "enum": ["done", "progress", "stuck"]]), "rating": integerField(1, 3), "note": stringField, "mark_task_done": boolField], ["outcome", "rating", "mark_task_done"], false)
+            ("Finish the current focus session with reflection. Does not start another session.", [("outcome", .oneOf(Outcome.allCases)), ("rating", .integer(in: FocusRating.allCases.map(\.rawValue))), ("note", .string()), ("mark_task_done", .boolean())], ["outcome", "rating", "mark_task_done"], false)
         case .getStatus:
-            (text, fields, required, readOnly) = ("Read the running timer and remaining seconds, or null.", [:], [], true)
+            ("Read the running timer and remaining seconds, or null.", [], [], true)
         case .getRecovery:
-            (text, fields, required, readOnly) = ("Read observed interruptions and pending Keep or Trim reviews with affected sessions and eligible seconds. Does not observe events, decide, or change timers. Manual channel only.", [:], [], true)
+            ("Read observed interruptions and pending Keep or Trim reviews with affected sessions and eligible seconds. Does not observe events, decide, or change timers. Manual channel only.", [], [], true)
         case .decideRecovery:
-            (text, fields, required, readOnly) = ("Explicitly keep recorded work or trim the saved eligible absence for an exact gap UUID. The first durable decision wins across retries. Unreliable clocks permit Keep only. Never changes a newer timer. Manual channel only.", ["id": recoveryIDField, "decision": ["type": "string", "enum": ["keep", "trim"]]], ["id", "decision"], false)
+            ("Explicitly keep recorded work or trim the saved eligible absence for an exact gap UUID. The first durable decision wins across retries. Unreliable clocks permit Keep only. Never changes a newer timer. Manual channel only.", [("id", .recoveryID), ("decision", .oneOf(RecoveryDecision.allCases))], ["id", "decision"], false)
         case .getCarryover:
-            (text, fields, required, readOnly) = ("Read unfinished planned tasks before date. Excludes undated inbox tasks. Does not move anything.", ["date": dateField], ["date"], true)
+            ("Read unfinished planned tasks before date. Excludes undated inbox tasks. Does not move anything.", [("date", .date)], ["date"], true)
         case .getHistory:
-            (text, fields, required, readOnly) = ("Read sessions and reflections by inclusive local start date. At most 366 days. No calendar or trend model is implied.", ["from": dateField, "to": dateField], ["from", "to"], true)
+            ("Read sessions and reflections by inclusive local start date. At most 366 days. No calendar or trend model is implied.", [("from", .date), ("to", .date)], ["from", "to"], true)
         case .getHistoryReport:
-            (text, fields, required, readOnly) = ("Read shared month/day/task/session history with focus and derived planned totals. Includes empty dates and deleted references. Inclusive local start dates, at most 366 days. Does not modify records.", ["from": dateField, "to": dateField], ["from", "to"], true)
+            ("Read shared month/day/task/session history with focus and derived planned totals. Includes empty dates and deleted references. Inclusive local start dates, at most 366 days. Does not modify records.", [("from", .date), ("to", .date)], ["from", "to"], true)
         case .getStats:
-            (text, fields, required, readOnly) = ("Read shared daily focus/average, weekly commitment completion, actual/planned accuracy, recorded focus quality, block rates, per-tag values and bounded streak. Defaults to 28 local dates through today, maximum 366; no future dates. Denominators, partial periods, coverage and missing evidence are explicit. Read-only.", ["from": dateField, "to": dateField], [], true)
+            ("Read shared daily focus/average, weekly commitment completion, actual/planned accuracy, recorded focus quality, block rates, per-tag values and bounded streak. Defaults to 28 local dates through today, maximum 366; no future dates. Denominators, partial periods, coverage and missing evidence are explicit. Read-only.", [("from", .date), ("to", .date)], [], true)
         case .getBlockStatus:
-            (text, fields, required, readOnly) = ("Read current blocker policy, rules, focus hours, today's hits and browser coverage.", [:], [], true)
+            ("Read current blocker policy, rules, focus hours, today's hits and browser coverage.", [], [], true)
         case .addBlockRule:
-            (text, fields, required, readOnly) = ("Tighten blocking by adding or re-enabling a domain or app rule. Omit kind to let Three decide: a .app path, an installed app's bundle ID, or reverse-DNS like com.apple.Music is an app; anything else, like app.slack.com, is a domain. Repeats return the covering rule. Never removes, disables or grants exceptions.", ["kind": .object(["type": "string", "enum": ["domain", "app"]]), "value": stringField], ["value"], false)
+            ("Tighten blocking by adding or re-enabling a domain or app rule. Omit kind to let Three decide: a .app path, an installed app's bundle ID, or reverse-DNS like com.apple.Music is an app; anything else, like app.slack.com, is a domain. Repeats return the covering rule. Never removes, disables or grants exceptions.", [("kind", .oneOf(BlockRuleKind.allCases)), ("value", .string())], ["value"], false)
         case .setTaskStrict:
-            (text, fields, required, readOnly) = ("Mark a live task strict. One-way and safe to repeat. No false or disable parameter exists.", ["id": idField], ["id"], false)
+            ("Mark a live task strict. One-way and safe to repeat. No false or disable parameter exists.", [("id", .id)], ["id"], false)
         }
-        return Tool(name: rawValue, description: text, inputSchema: objectSchema(fields, required: required),
-                    annotations: .init(readOnlyHint: readOnly, openWorldHint: false))
+    }
+
+    /// The input contract every call is checked against before it runs.
+    var input: Field {
+        let spec = spec
+        return .object(spec.fields, required: spec.required)
+    }
+
+    var definition: Tool {
+        let spec = spec
+        return Tool(name: rawValue, description: spec.text, inputSchema: input.json,
+                    annotations: .init(readOnlyHint: spec.readOnly, openWorldHint: false))
     }
 }
 
-private let stringField: Value = ["type": "string"]
-private let boolField: Value = ["type": "boolean"]
-private let idField: Value = ["type": "string", "minLength": 1, "description": "Exact Store UUID, never a list position or prefix."]
-private let recoveryIDField: Value = ["type": "string", "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$", "description": "Exact recovery gap UUID from get_recovery. Preserve its spelling."]
-private let dateField: Value = ["type": "string", "description": "today, tomorrow, yesterday, or a real yyyy-MM-dd local date."]
-private let blockField = integerField(5, 480)
-private let timestampPattern = #"^[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]+)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])$"#
-private let taskFields: [String: Value] = [
-    "title": ["type": "string", "minLength": 1], "category": stringField, "block_minutes": blockField,
-    "scheduled_start": ["type": "string", "format": "date-time", "pattern": .string(timestampPattern)], "strict": boolField,
-    "linear": stringField, "notes": stringField, "tags": ["type": "array", "items": stringField],
-]
-private let taskSchema = objectSchema(taskFields, required: ["title", "category", "block_minutes"])
+/// One tool input: the JSON Schema published in tools/list and the check run before a call. Both come from
+/// this one description, so what agents are told and what the server accepts cannot drift apart. The check
+/// covers the keywords the schemas use; `format`, `default` and `description` only inform.
+private struct Field: Sendable {
+    typealias Property = (name: String, field: Field)
 
-private func integerField(_ low: Int, _ high: Int) -> Value { ["type": "integer", "minimum": .int(low), "maximum": .int(high)] }
-private func objectSchema(_ fields: [String: Value], required: [String]) -> Value {
-    ["type": "object", "properties": .object(fields), "required": .array(required.map(Value.string)), "additionalProperties": false]
+    indirect enum Kind: Sendable {
+        case string, integer, boolean
+        case array(Field)
+        case object([Property], required: [String])
+    }
+
+    let kind: Kind
+    var allowed: [Value]?
+    var minLength: Int?
+    var pattern: String?
+    var format: String?
+    var minimum: Int?
+    var maximum: Int?
+    var minItems: Int?
+    var maxItems: Int?
+    var defaultValue: Value?
+    var description: String?
+
+    static func string(minLength: Int? = nil, pattern: String? = nil, format: String? = nil, description: String? = nil) -> Field {
+        Field(kind: .string, minLength: minLength, pattern: pattern, format: format, description: description)
+    }
+
+    /// A string that must be one of `choices`, listed in their declared order.
+    static func oneOf<Choice: RawRepresentable>(_ choices: some Sequence<Choice>) -> Field where Choice.RawValue == String {
+        .oneOf(choices.map(\.rawValue))
+    }
+
+    static func oneOf(_ choices: [String]) -> Field { Field(kind: .string, allowed: choices.map(Value.string)) }
+
+    static func integer(minimum: Int? = nil, maximum: Int? = nil) -> Field {
+        Field(kind: .integer, minimum: minimum, maximum: maximum)
+    }
+
+    static func integer(_ range: ClosedRange<Int>) -> Field { .integer(minimum: range.lowerBound, maximum: range.upperBound) }
+
+    /// An integer from the smallest to the largest of `values`.
+    static func integer(in values: [Int]) -> Field { .integer(minimum: values.min(), maximum: values.max()) }
+
+    static func boolean(default value: Bool? = nil, only allowed: Bool? = nil) -> Field {
+        Field(kind: .boolean, allowed: allowed.map { [.bool($0)] }, defaultValue: value.map(Value.bool))
+    }
+
+    static func array(of items: Field, minItems: Int? = nil, maxItems: Int? = nil) -> Field {
+        Field(kind: .array(items), minItems: minItems, maxItems: maxItems)
+    }
+
+    static func object(_ properties: [Property], required: [String]) -> Field {
+        Field(kind: .object(properties, required: required))
+    }
+
+    static let id = Field.string(minLength: 1, description: "Exact Store UUID, never a list position or prefix.")
+    static let recoveryID = Field.string(pattern: "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$",
+                                         description: "Exact recovery gap UUID from get_recovery. Preserve its spelling.")
+    static let date = Field.string(description: "today, tomorrow, yesterday, or a real yyyy-MM-dd local date.")
+    static let blockMinutes = Field.integer(5...480)
+    static let taskProperties: [Property] = [
+        ("title", .string(minLength: 1)), ("category", .string()), ("block_minutes", .blockMinutes),
+        ("scheduled_start", .string(pattern: #"^[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]+)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])$"#, format: "date-time")),
+        ("strict", .boolean()), ("linear", .string()), ("notes", .string()), ("tags", .array(of: .string())),
+    ]
+    static let task = Field.object(taskProperties, required: ["title", "category", "block_minutes"])
+
+    var json: Value {
+        var schema: [String: Value]
+        switch kind {
+        case .string: schema = ["type": "string"]
+        case .integer: schema = ["type": "integer"]
+        case .boolean: schema = ["type": "boolean"]
+        case .array(let items): schema = ["type": "array", "items": items.json]
+        case .object(let properties, let required):
+            schema = ["type": "object", "properties": .object(Dictionary(properties.map { ($0.name, $0.field.json) }) { $1 }),
+                      "required": .array(required.map(Value.string)), "additionalProperties": false]
+        }
+        if let allowed { schema["enum"] = .array(allowed) }
+        if let minLength { schema["minLength"] = .int(minLength) }
+        if let pattern { schema["pattern"] = .string(pattern) }
+        if let format { schema["format"] = .string(format) }
+        if let minimum { schema["minimum"] = .int(minimum) }
+        if let maximum { schema["maximum"] = .int(maximum) }
+        if let minItems { schema["minItems"] = .int(minItems) }
+        if let maxItems { schema["maxItems"] = .int(maxItems) }
+        if let defaultValue { schema["default"] = defaultValue }
+        if let description { schema["description"] = .string(description) }
+        return .object(schema)
+    }
+
+    /// Refuses `value` naming the field at fault: an object's own name for unknown or missing keys, the array's
+    /// name for any of its items, and otherwise the property. Properties are checked in schema order.
+    func check(_ value: Value, field name: String = "arguments") throws {
+        let invalid = ThreeError.invalid("Invalid field \(name). See tools/list for supported fields and types.")
+        if let allowed, !allowed.contains(value) { throw invalid }
+        switch kind {
+        case .object(let properties, let required):
+            guard let object = value.objectValue,
+                  object.keys.allSatisfy({ key in properties.contains { $0.name == key } }),
+                  required.allSatisfy({ object[$0] != nil }) else { throw invalid }
+            for property in properties {
+                if let item = object[property.name] { try property.field.check(item, field: property.name) }
+            }
+        case .string:
+            guard let string = value.stringValue, string.count >= minLength ?? 0 else { throw invalid }
+            if let pattern, string.range(of: pattern, options: .regularExpression) != string.startIndex..<string.endIndex {
+                throw invalid
+            }
+        case .integer:
+            guard let integer = value.intValue, integer >= minimum ?? .min, integer <= maximum ?? .max else { throw invalid }
+        case .boolean:
+            guard value.boolValue != nil else { throw invalid }
+        case .array(let items):
+            guard let array = value.arrayValue, array.count >= minItems ?? 0, array.count <= maxItems ?? .max else { throw invalid }
+            for item in array { try items.check(item, field: name) }
+        }
+    }
 }
 
 private struct ThreeMCP: Sendable {
@@ -193,11 +302,10 @@ private struct ThreeMCP: Sendable {
     var definitions: [Tool] {
         tools.map { tool in
             guard tool == .planDay, let scheduled else { return tool.definition }
+            let input = Field.object([("date", .oneOf([scheduled.day.rawValue])), ("tasks", .array(of: .task, minItems: 1, maxItems: Rules.maxTasks)),
+                                      ("commit", .boolean(only: false))], required: ["date", "tasks"])
             return Tool(name: tool.rawValue, description: "Create one draft for \(scheduled.day). Preserves all existing plans. Never commits or starts a timer.",
-                        inputSchema: objectSchema(["date": ["type": "string", "enum": [.string(scheduled.day.rawValue)]],
-                                                   "tasks": ["type": "array", "items": taskSchema, "minItems": 1, "maxItems": 5],
-                                                   "commit": ["type": "boolean", "enum": [false]]], required: ["date", "tasks"]),
-                        annotations: .init(readOnlyHint: false, openWorldHint: false))
+                        inputSchema: input.json, annotations: .init(readOnlyHint: false, openWorldHint: false))
         }
     }
 
@@ -206,11 +314,12 @@ private struct ThreeMCP: Sendable {
         do {
             guard tools.contains(tool) else { return failure("scheduled_only", "Scheduled mode permits reads and draft creation only.") }
             if let scheduled { try store.validateScheduledContext(scheduled) }
-            try validate(.object(arguments), schema: tool.definition.inputSchema)
-            return try perform(tool, MCPArguments(values: arguments))
+            // Scheduled plan_day is held to the ordinary contract here and to its narrower one in perform.
+            try tool.input.check(.object(arguments))
+            return try perform(tool, MCPInput(arguments: arguments))
         } catch let error as ThreeError {
             let code: String = switch error {
-            case .tooManyTasks: "too_many_tasks"
+            case .tooManyTasks, .replanFull: "too_many_tasks"
             case .noSuchTask: "no_such_task"
             case .noSuchCategory: "no_such_category"
             case .noRunningSession: "no_running_session"
@@ -227,114 +336,174 @@ private struct ThreeMCP: Sendable {
         }
     }
 
-    private func perform(_ tool: MCPTool, _ a: MCPArguments) throws -> CallTool.Result {
+    private func perform(_ tool: MCPTool, _ input: MCPInput) throws -> CallTool.Result {
         switch tool {
         case .getToday: return try result(MCPDay(store.snapshot()))
-        case .getDay: return try result(MCPDay(store.snapshot(for: a.day("date"))))
+        case .getDay: return try result(MCPDay(store.snapshot(for: parsePlanDay(input(DateInput.self).date))))
         case .planDay:
-            let day = try a.day("date")
-            let tasks = try a.array("tasks").map { value in try MCPArguments(values: value.objectValue!).newTask() }
+            let plan = try input(PlanDayInput.self)
+            let day = try parsePlanDay(plan.date)
+            let tasks = try plan.tasks.map { try $0.newTask() }
             if let scheduled {
-                guard try a.requiredString("date") == scheduled.day.rawValue, day == scheduled.day, a.bool("commit") != true else {
+                guard plan.date == scheduled.day.rawValue, day == scheduled.day, plan.commit != true else {
                     return failure("scheduled_only", "Scheduled mode only creates an uncommitted draft for its target date.")
                 }
                 try store.createScheduledDraft(tasks, context: scheduled)
             } else {
-                try store.setPlan(tasks, day: day, source: .mcp, commit: a.bool("commit") ?? false)
+                try store.setPlan(tasks, day: day, source: .mcp, commit: plan.commit ?? false)
             }
             let snapshot = try store.snapshot(for: day)
             return try result(MCPPlanResult(day: MCPDay(snapshot), warnings: snapshot.activeTaskCount > Rules.idealTasks ? ["More than three tasks are planned. Leave room for buffer."] : []))
-        case .commitDay: try store.commit(day: a.day("date"))
-        case .addTask: return try result(store.addTask(a.newTask(), day: a.day("date"), source: .mcp))
+        case .commitDay: try store.commit(day: parsePlanDay(input(DateInput.self).date))
+        case .addTask:
+            let task = try input(TaskInput.self)
+            return try result(store.addTask(task.newTask(), day: parsePlanDay(input(DateInput.self).date), source: .mcp))
         case .updateTask:
-            try store.updateTask(a.requiredString("id"), title: a.string("title"), category: a.string("category"), blockMinutes: a.int("block_minutes"), notes: a.string("notes"))
-        case .removeTask: try store.removeTask(a.requiredString("id"))
-        case .moveTask: try store.moveTask(a.requiredString("id"), to: a.requiredInt("index"))
+            let edit = try input(UpdateTaskInput.self)
+            try store.updateTask(edit.id, title: edit.title, category: edit.category, blockMinutes: edit.blockMinutes, notes: edit.notes)
+        case .removeTask: try store.removeTask(input(IDInput.self).id)
+        case .moveTask:
+            let move = try input(MoveTaskInput.self)
+            try store.moveTask(move.id, to: move.index)
         case .setTaskStatus:
-            let status = TaskStatus(rawValue: try a.requiredString("status"))!
-            try store.updateTask(a.requiredString("id"), status: status, notes: a.string("note"))
+            let change = try input(StatusInput.self)
+            try store.updateTask(change.id, status: change.status, notes: change.note)
         case .carryTask:
-            if a.string("date") != nil { return try result(store.carryTask(a.requiredString("id"), to: a.day("date"))) }
-            return try result(store.pushToTomorrow(a.requiredString("id")))
-        case .dismissCarry: return try result(store.dismissCarry(a.requiredString("id")))
-        case .getDayClose: return try result(store.dayCloseSummary(for: a.day("date")))
-        case .closeDay: return try result(store.closeDay(a.day("date")))
+            let carry = try input(CarryInput.self)
+            return try result(store.carry(carry.id, to: carry.date.map { CarryDestination.day(try parsePlanDay($0)) } ?? .dayAfterPlan))
+        case .dismissCarry: return try result(store.dismissCarry(input(IDInput.self).id))
+        case .getDayClose: return try result(store.dayCloseSummary(for: parsePlanDay(input(DateInput.self).date)))
+        case .closeDay: return try result(store.closeDay(parsePlanDay(input(DateInput.self).date)))
         case .scheduleTask:
-            let date = try a.requiredString("date")
-            try store.schedule(a.requiredString("id"), on: date == "inbox" ? nil : a.day("date"))
+            let move = try input(ScheduleInput.self)
+            try store.schedule(move.id, on: move.date == "inbox" ? nil : parsePlanDay(move.date))
         case .listCategories: return try result(store.categories())
         case .upsertCategory:
-            if let id = a.string("id") {
-                try store.updateCategory(id, name: a.string("name"), colorHex: a.string("color_hex"), archived: a.bool("archived"))
+            let category = try input(CategoryInput.self)
+            if let id = category.id {
+                try store.updateCategory(id, name: category.name, colorHex: category.colorHex, archived: category.archived)
             } else {
-                guard a.bool("archived") != true else { throw ThreeError.invalid("Create an active category before archiving it.") }
-                return try result(store.addCategory(name: a.requiredString("name"), colorHex: a.requiredString("color_hex")))
+                guard category.archived != true else { throw ThreeError.invalid("Create an active category before archiving it.") }
+                guard let name = category.name else { throw ThreeError.invalid("Missing string field name.") }
+                guard let colorHex = category.colorHex else { throw ThreeError.invalid("Missing string field color_hex.") }
+                return try result(store.addCategory(name: name, colorHex: colorHex))
             }
         case .startFocus:
-            let session = try store.startFocus(taskId: a.string("task_id"), minutes: a.int("minutes"))
+            let start = try input(StartFocusInput.self)
+            let session = try store.startFocus(taskId: start.taskId, minutes: start.minutes)
             ensureAppRunning()
             return try result(session)
         case .pause: try store.pause()
-        case .resume: try store.resume()
+        case .resume:
+            try store.resume()
+            ensureAppRunning()
         case .stop: try store.stop()
-        case .extend: try store.extend(minutes: a.requiredInt("minutes"))
+        case .extend:
+            try store.extend(minutes: input(ExtendInput.self).minutes)
+            ensureAppRunning()
         case .startBreak:
-            let session = try store.startBreak(minutes: a.int("minutes"))
+            let session = try store.startBreak(minutes: input(BreakInput.self).minutes)
             ensureAppRunning()
             return try result(session)
         case .finishFocus:
-            try store.finishFocus(outcome: Outcome(rawValue: a.requiredString("outcome"))!, rating: FocusRating(rawValue: a.requiredInt("rating"))!, note: a.string("note"), markTaskDone: a.bool("mark_task_done")!)
+            let finish = try input(FinishFocusInput.self)
+            try store.finishFocus(outcome: finish.outcome, rating: finish.rating, note: finish.note, markTaskDone: finish.markTaskDone)
         case .getStatus: return try result(dayJSON(store.snapshot()).running)
         case .getRecovery: return try result(store.recoveryStatus())
         case .decideRecovery:
-            return try result(store.decideRecovery(a.requiredString("id"), decision: parseRecoveryDecision(a.requiredString("decision"))))
-        case .getCarryover: return try result(store.carryover(before: a.day("date")).map(MCPTask.init))
-        case .getHistory: return try result(store.history(from: a.day("from"), through: a.day("to")))
-        case .getHistoryReport: return try result(store.historyReport(from: a.day("from"), through: a.day("to")))
+            let decision = try input(RecoveryInput.self)
+            return try result(store.decideRecovery(decision.id, decision: decision.decision))
+        case .getCarryover: return try result(store.carryover(before: parsePlanDay(input(DateInput.self).date)).map(MCPTask.init))
+        case .getHistory:
+            let range = try input(RangeInput.self)
+            return try result(store.history(from: parsePlanDay(range.from), through: parsePlanDay(range.to)))
+        case .getHistoryReport:
+            let range = try input(RangeInput.self)
+            return try result(store.historyReport(from: parsePlanDay(range.from), through: parsePlanDay(range.to)))
         case .getStats:
-            return try result(store.stats(from: a.string("from") == nil ? nil : a.day("from"),
-                                          through: a.string("to") == nil ? nil : a.day("to")))
+            let range = try input(OpenRangeInput.self)
+            return try result(store.stats(from: range.from.map(parsePlanDay), through: range.to.map(parsePlanDay)))
         case .getBlockStatus: return try result(BlockStatusJSON(store.blockStatus(), now: Date()))
         case .addBlockRule:
-            let value = try a.requiredString("value")
-            let target: BlockTarget = switch a.string("kind") {
-            case nil: try BlockTarget(classifying: value, isInstalledApp: isInstalledApp)
-            case "domain": .domain(try BlockDomain(parsing: value))
-            case "app": try BlockTarget(app: value)
-            case _?: throw ThreeError.invalid("Block rule kind must be domain or app.")
+            let rule = try input(BlockRuleInput.self)
+            let target: BlockTarget = switch rule.kind {
+            case nil: try BlockTarget(classifying: rule.value, isInstalledApp: isInstalledApp)
+            case .domain?: .domain(try BlockDomain(parsing: rule.value))
+            case .app?: try BlockTarget(app: rule.value)
             }
-            let rule = try store.addBlockRule(target)
-            return try result(AddedBlockRuleJSON(rule: rule, status: BlockStatusJSON(store.blockStatus(), now: Date())))
-        case .setTaskStrict: try store.setTaskStrict(a.requiredString("id"))
+            let added = try store.addBlockRule(target)
+            return try result(AddedBlockRuleJSON(rule: added, status: BlockStatusJSON(store.blockStatus(), now: Date())))
+        case .setTaskStrict: try store.setTaskStrict(input(IDInput.self).id)
         }
         return try result(["ok": true])
     }
 }
 
-private struct MCPArguments {
-    let values: [String: Value]
-    func string(_ name: String) -> String? { values[name]?.stringValue }
-    func int(_ name: String) -> Int? { values[name]?.intValue }
-    func bool(_ name: String) -> Bool? { values[name]?.boolValue }
-    func requiredString(_ name: String) throws -> String {
-        guard let value = string(name) else { throw ThreeError.invalid("Missing string field \(name).") }
-        return value
+/// A call's arguments after they passed the tool's input contract, read as that tool's typed input.
+private struct MCPInput {
+    let arguments: [String: Value]
+
+    func callAsFunction<Input: Decodable>(_: Input.Type) throws -> Input {
+        do {
+            return try JSONDecoder().decode(Input.self, from: JSONEncoder().encode(arguments))
+        } catch {
+            // The contract check already passed, so this means the typed input and the schema disagree.
+            throw ThreeError.invalid("Invalid field arguments. See tools/list for supported fields and types.")
+        }
     }
-    func requiredInt(_ name: String) throws -> Int {
-        guard let value = int(name) else { throw ThreeError.invalid("Missing integer field \(name).") }
-        return value
-    }
-    func array(_ name: String) throws -> [Value] {
-        guard let value = values[name]?.arrayValue else { throw ThreeError.invalid("Missing array field \(name).") }
-        return value
-    }
-    func day(_ name: String) throws -> DayKey {
-        try parsePlanDay(requiredString(name))
+}
+
+private struct DateInput: Decodable { let date: String }
+private struct IDInput: Decodable { let id: String }
+private struct RangeInput: Decodable { let from: String, to: String }
+private struct OpenRangeInput: Decodable { let from: String?, to: String? }
+private struct MoveTaskInput: Decodable { let id: String, index: Int }
+private struct CarryInput: Decodable { let id: String, date: String? }
+private struct ScheduleInput: Decodable { let id: String, date: String }
+private struct ExtendInput: Decodable { let minutes: Int }
+private struct BreakInput: Decodable { let minutes: Int? }
+private struct RecoveryInput: Decodable { let id: String, decision: RecoveryDecision }
+private struct PlanDayInput: Decodable { let date: String, tasks: [TaskInput], commit: Bool? }
+
+private struct StatusInput: Decodable {
+    /// Active needs start_focus and carried needs carry_task, so neither can be set directly.
+    static let settable = TaskStatus.allCases.filter { $0 != .active && $0 != .carried }
+    let id: String, status: TaskStatus, note: String?
+}
+
+private struct UpdateTaskInput: Decodable {
+    let id: String, title: String?, category: String?, blockMinutes: Int?, notes: String?
+    enum CodingKeys: String, CodingKey { case id, title, category, blockMinutes = "block_minutes", notes }
+}
+
+private struct CategoryInput: Decodable {
+    let id: String?, name: String?, colorHex: String?, archived: Bool?
+    enum CodingKeys: String, CodingKey { case id, name, colorHex = "color_hex", archived }
+}
+
+private struct StartFocusInput: Decodable {
+    let taskId: String?, minutes: Int?
+    enum CodingKeys: String, CodingKey { case taskId = "task_id", minutes }
+}
+
+private struct FinishFocusInput: Decodable {
+    let outcome: Outcome, rating: FocusRating, note: String?, markTaskDone: Bool
+    enum CodingKeys: String, CodingKey { case outcome, rating, note, markTaskDone = "mark_task_done" }
+}
+
+private enum BlockRuleKind: String, CaseIterable, Decodable { case domain, app }
+private struct BlockRuleInput: Decodable { let kind: BlockRuleKind?, value: String }
+
+private struct TaskInput: Decodable {
+    let title: String, category: String, blockMinutes: Int
+    let scheduledStart: String?, strict: Bool?, linear: String?, notes: String?, tags: [String]?
+    enum CodingKeys: String, CodingKey {
+        case title, category, blockMinutes = "block_minutes", scheduledStart = "scheduled_start", strict, linear, notes, tags
     }
 
     func newTask() throws -> NewTask {
         var start: Date?
-        if let raw = string("scheduled_start") {
+        if let raw = scheduledStart {
             guard DayKey(String(raw.prefix(10))) != nil else {
                 throw ThreeError.invalid("scheduled_start needs a valid calendar date.")
             }
@@ -346,36 +515,8 @@ private struct MCPArguments {
             }
             guard start != nil else { throw ThreeError.invalid("scheduled_start needs an ISO 8601 timestamp with timezone.") }
         }
-        return try NewTask(title: requiredString("title"), category: requiredString("category"), blockMinutes: requiredInt("block_minutes"), scheduledStart: start, strict: bool("strict") ?? false, linearRef: string("linear"), notes: string("notes") ?? "", tags: values["tags"]?.arrayValue?.compactMap(\.stringValue) ?? [])
-    }
-}
-
-private func validate(_ value: Value, schema: Value, field: String = "arguments") throws {
-    let rules = schema.objectValue!
-    func reject() throws -> Never { throw ThreeError.invalid("Invalid field \(field). See tools/list for supported fields and types.") }
-    if let allowed = rules["enum"]?.arrayValue, !allowed.contains(value) { try reject() }
-    switch rules["type"]?.stringValue {
-    case "object":
-        guard let object = value.objectValue else { try reject() }
-        let properties = rules["properties"]!.objectValue!
-        guard Set(object.keys).isSubset(of: Set(properties.keys)),
-              (rules["required"]?.arrayValue ?? []).allSatisfy({ object[$0.stringValue!] != nil }) else { try reject() }
-        for (key, item) in object { try validate(item, schema: properties[key]!, field: key) }
-    case "string":
-        guard let string = value.stringValue else { try reject() }
-        if let minimum = rules["minLength"]?.intValue, string.count < minimum { try reject() }
-        if let pattern = rules["pattern"]?.stringValue,
-           string.range(of: pattern, options: .regularExpression) != string.startIndex..<string.endIndex { try reject() }
-    case "integer":
-        guard let integer = value.intValue else { try reject() }
-        if let minimum = rules["minimum"]?.intValue, integer < minimum { try reject() }
-        if let maximum = rules["maximum"]?.intValue, integer > maximum { try reject() }
-    case "boolean": guard value.boolValue != nil else { try reject() }
-    case "array":
-        guard let array = value.arrayValue else { try reject() }
-        if let maximum = rules["maxItems"]?.intValue, array.count > maximum { try reject() }
-        for item in array { try validate(item, schema: rules["items"]!, field: field) }
-    default: preconditionFailure("Unsupported tool schema")
+        return NewTask(title: title, category: category, blockMinutes: blockMinutes, scheduledStart: start, strict: strict ?? false,
+                       linearRef: linear, notes: notes ?? "", tags: tags ?? [])
     }
 }
 
@@ -413,7 +554,8 @@ private func mcpJSON<T: Encodable>(_ value: T) throws -> String {
 private func result<T: Encodable>(_ value: T) throws -> CallTool.Result { .init(content: [.text(text: try mcpJSON(value), annotations: nil, _meta: nil)], isError: false) }
 private func failure(_ code: String, _ message: String) -> CallTool.Result {
     struct Failure: Encodable { let code: String; let message: String }
-    let text = try! mcpJSON(Failure(code: code, message: message))
+    // Two strings always encode; the literal only keeps this path free of a crash.
+    let text = (try? mcpJSON(Failure(code: code, message: message))) ?? #"{"code":"internal_error","message":"Operation failed."}"#
     return .init(content: [.text(text: text, annotations: nil, _meta: nil)], isError: true)
 }
 

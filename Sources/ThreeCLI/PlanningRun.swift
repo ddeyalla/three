@@ -12,6 +12,11 @@ struct PlanningRunCommand: AsyncParsableCommand {
               let database = ProcessInfo.processInfo.environment["THREE_DB"], database.hasPrefix("/") else {
             throw ValidationError("Planning supervision needs a run UUID and absolute THREE_DB.")
         }
+        // The real executable, not argv[0], which is cwd-relative when three runs by bare name.
+        // Resolved before claiming supervision so a failure can't strand the run.
+        guard let helper = Bundle.main.executableURL?.resolvingSymlinksInPath() else {
+            throw ValidationError("Can't tell where this three lives.")
+        }
         var input = stat()
         guard fstat(STDIN_FILENO, &input) == 0, input.st_mode & S_IFMT == S_IFIFO else {
             throw ValidationError("Planning supervision needs the app's control pipe.")
@@ -36,7 +41,6 @@ struct PlanningRunCommand: AsyncParsableCommand {
             }
         }
         defer { channel.readabilityHandler = nil }
-        let helper = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
         let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
         let environment = PlanningCommand.environment(run: run, helper: helper,
                                                       database: URL(fileURLWithPath: database), directory: directory)

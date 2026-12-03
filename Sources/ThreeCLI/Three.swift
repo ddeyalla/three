@@ -92,6 +92,15 @@ struct TaskJSON: Encodable {
     let focusedMinutes: Int, status: String, strict: Bool, linear: String?, tags: [String]
 }
 
+extension TaskJSON {
+    init(_ row: TaskRow, number: Int) {
+        self.init(number: number, id: row.id, title: row.task.title, category: row.category.name,
+                  blockMinutes: row.task.blockMinutes, focusedMinutes: Int(row.focusedSeconds / 60),
+                  status: row.task.status.rawValue, strict: row.task.strict, linear: row.task.linearRef,
+                  tags: row.tags.map(\.name))
+    }
+}
+
 struct SessionJSON: Encodable {
     let id: String, kind: String, taskId: String?, startedAt: Date, plannedEnd: Date
     let paused: Bool, remainingSeconds: Int
@@ -104,11 +113,7 @@ struct DayJSON: Encodable {
 
 func dayJSON(_ snap: DaySnapshot) -> DayJSON {
     let now = Date()
-    let tasks = snap.tasks.filter { $0.task.status != .dropped }.enumerated().map { i, r in
-        TaskJSON(number: i + 1, id: r.id, title: r.task.title, category: r.category.name, blockMinutes: r.task.blockMinutes,
-                 focusedMinutes: Int(r.focusedSeconds / 60), status: r.task.status.rawValue, strict: r.task.strict,
-                 linear: r.task.linearRef, tags: r.tags.map(\.name))
-    }
+    let tasks = snap.tasks.filter { $0.task.status != .dropped }.enumerated().map { i, r in TaskJSON(r, number: i + 1) }
     let running = snap.running.map {
         SessionJSON(id: $0.id, kind: $0.kind.rawValue, taskId: $0.taskId, startedAt: $0.startedAt, plannedEnd: $0.plannedEnd,
                     paused: $0.isPaused, remainingSeconds: Int($0.remaining(at: now)))
@@ -175,11 +180,8 @@ func parseRecoveryGapID(_ raw: String) throws -> String {
 }
 
 func parseRecoveryDecision(_ raw: String) throws -> RecoveryDecision {
-    switch raw {
-    case "keep": return .keep
-    case "trim": return .trim
-    default: throw ThreeError.invalid("Recovery decision must be keep or trim.")
-    }
+    guard let decision = RecoveryDecision(rawValue: raw) else { throw ThreeError.invalid("Recovery decision must be keep or trim.") }
+    return decision
 }
 
 struct RecoveryCommand: ParsableCommand {
@@ -306,17 +308,14 @@ struct Stop: ParsableCommand {
 struct Done: ParsableCommand {
     static let configuration = CommandConfiguration(abstract: "Mark a task done (ends its running session).")
     @Argument(help: "Task number, or id on any day.") var task: String
-    @Option(help: "One-line note for the session.") var note: String?
+    @Option(help: "One-line note for the running block of this task. Refused when the task has none.") var note: String?
 
     func run() throws {
         let s = try store()
         let today = try s.snapshot()
         let row = try s.resolveTask(task, today: today.day, requireOpen: true)
-        if today.running?.taskId == row.id {
-            try s.finishFocus(outcome: .done, rating: .okay, note: note, markTaskDone: true)
-        } else {
-            try s.setTaskStatus(row.id, .done)
-        }
+        // Core ends this task's running block, if any, in the same write; no rating is invented for it.
+        try s.setTaskStatus(row.id, .done, sessionNote: note)
         if !today.tasks.contains(where: { $0.id == row.id }) { print("Done: \(row.task.title) [\(row.id)].") }
         printDay(try s.snapshot())
     }
@@ -337,7 +336,7 @@ struct Tomorrow: ParsableCommand {
     @Argument(help: "Task number or id.") var task: String
     func run() throws {
         let s = try store()
-        try s.carryForward(s.resolveTask(task).id)
+        try s.carry(s.resolveTask(task).id, to: .tomorrow(today: .today))
         printDay(try s.snapshot())
     }
 }
@@ -351,17 +350,9 @@ struct Capture: ParsableCommand {
 
     func run() throws {
         let s = try store()
-        let quick = QuickAdd.parse(words.joined(separator: " "), categories: try s.categories().filter { !$0.archived }.map(\.name))
-        let prefs = try s.preferences()
-        let fallback = try s.categories().first { !$0.archived }?.name ?? ""
-        let new = NewTask(title: quick.title, category: quick.category ?? fallback,
-                          blockMinutes: quick.minutes ?? prefs.defaultBlockMinutes, tags: quick.tags)
-        switch quick.when {
-        case .day(let day)?:
-            try s.addTask(new, day: day, source: .cli)
+        if let day = try s.capture(words.joined(separator: " "), defaultDay: nil, source: .cli).day {
             printDay(try s.snapshot(for: day))
-        case .inbox?, nil:
-            try s.addToInbox(new, source: .cli)
+        } else {
             printInbox(try s.inbox())
         }
     }
@@ -380,11 +371,7 @@ struct Inbox: ParsableCommand {
     func run() throws {
         let rows = try store().inbox()
         if common.json {
-            try emit(rows.enumerated().map { i, r in
-                TaskJSON(number: i + 1, id: r.id, title: r.task.title, category: r.category.name, blockMinutes: r.task.blockMinutes,
-                         focusedMinutes: 0, status: r.task.status.rawValue, strict: r.task.strict, linear: r.task.linearRef,
-                         tags: r.tags.map(\.name))
-            })
+            try emit(rows.enumerated().map { i, r in TaskJSON(r, number: i + 1) })
         } else {
             printInbox(rows)
         }
@@ -449,7 +436,7 @@ struct Steps: ParsableCommand {
             let s = try store()
             let steps = try ref.row(s).steps
             guard (1...max(1, steps.count)).contains(number), number <= steps.count else { throw ValidationError("No step \(number).") }
-            try s.setStep(steps[number - 1].id, done: !steps[number - 1].done)
+            try s.toggleStep(steps[number - 1].id)
             printDay(try s.snapshot())
         }
     }
@@ -533,11 +520,7 @@ struct Logbook: ParsableCommand {
         if common.json {
             struct D: Encodable { let date: String, tasks: [TaskJSON] }
             return try emit(log.map { d in
-                D(date: d.day.rawValue, tasks: d.tasks.enumerated().map { i, r in
-                    TaskJSON(number: i + 1, id: r.id, title: r.task.title, category: r.category.name, blockMinutes: r.task.blockMinutes,
-                             focusedMinutes: Int(r.focusedSeconds / 60), status: r.task.status.rawValue, strict: r.task.strict,
-                             linear: r.task.linearRef, tags: r.tags.map(\.name))
-                })
+                D(date: d.day.rawValue, tasks: d.tasks.enumerated().map { i, r in TaskJSON(r, number: i + 1) })
             })
         }
         if log.isEmpty { return print("Nothing finished in the last \(days) days.") }
@@ -646,7 +629,7 @@ struct CarryCommand: ParsableCommand {
     @OptionGroup var common: Common
 
     func run() throws {
-        let task = try store().carryTask(id, to: date.day())
+        let task = try store().carry(id, to: .day(date.day()))
         if common.json { return try emit(task) }
         print("Accepted \(task.title) [\(task.id)].")
     }
@@ -707,7 +690,7 @@ struct Tags: ParsableCommand {
         func run() throws {
             let s = try store()
             let row = try s.resolveTask(task)
-            for name in names { try s.addTag(name, to: row.id) }
+            try s.addTags(names, to: row.id)
             printDay(try s.snapshot())
         }
     }
@@ -738,7 +721,7 @@ struct Tags: ParsableCommand {
     }
 
     static func id(_ name: String, _ s: Store) throws -> String {
-        let clean = name.hasPrefix("@") ? String(name.dropFirst()) : name
+        let clean = Tag.clean(name)
         guard let t = try s.tags(includeArchived: true).first(where: { $0.name.caseInsensitiveCompare(clean) == .orderedSame }) else {
             throw ValidationError("No tag named \"\(clean)\".")
         }
@@ -763,13 +746,16 @@ struct Settings: ParsableCommand {
 
     func run() throws {
         let s = try store()
-        var p = try s.preferences()
-        if let session { p.sessionMinutes = try parseMinutes(session) }
-        if let shortBreak { p.shortBreakMinutes = try parseMinutes(shortBreak) }
-        if let longBreak { p.longBreakMinutes = try parseMinutes(longBreak) }
-        if let longBreakAfter { p.longBreakAfterMinutes = try parseMinutes(longBreakAfter) }
-        if let block { p.defaultBlockMinutes = try parseMinutes(block) }
-        if p != (try s.preferences()) { try s.setPreferences(p) }
+        let session = try self.session.map(parseMinutes), shortBreak = try self.shortBreak.map(parseMinutes)
+        let longBreak = try self.longBreak.map(parseMinutes), longBreakAfter = try self.longBreakAfter.map(parseMinutes)
+        let block = try self.block.map(parseMinutes)
+        let p = try s.updatePreferences { p in
+            if let session { p.sessionMinutes = session }
+            if let shortBreak { p.shortBreakMinutes = shortBreak }
+            if let longBreak { p.longBreakMinutes = longBreak }
+            if let longBreakAfter { p.longBreakAfterMinutes = longBreakAfter }
+            if let block { p.defaultBlockMinutes = block }
+        }
         if common.json { return try emit(p) }
         print("""
         session          \(p.sessionMinutes)m

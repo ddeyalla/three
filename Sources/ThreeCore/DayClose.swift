@@ -4,6 +4,10 @@ import GRDB
 public struct DayCloseSettings: Codable, Equatable, Sendable {
     public var closeMinute: Int = 22 * 60
     public init() {}
+
+    func validate() throws {
+        guard ClockTime(minuteOfDay: closeMinute) != nil else { throw ThreeError.invalid("Choose a time within the day.") }
+    }
 }
 
 public struct CommittedTask: Codable, Equatable, Sendable {
@@ -88,7 +92,7 @@ public struct DayCloseSummary: Codable, Equatable, Identifiable, Sendable {
     public let focusedSeconds: TimeInterval
     public var id: String { planId }
     public var plannedMinutes: Int {
-        commitment?.plannedMinutes ?? tasks.filter { $0.status != .dropped && $0.status != .carried }
+        commitment?.plannedMinutes ?? tasks.filter(\.status.countsTowardPlan)
             .reduce(0) { $0 + $1.blockMinutes }
     }
     public var doneCount: Int { tasks.filter { $0.status == .done }.count }
@@ -148,33 +152,24 @@ extension Store {
     }
 
     func dayCloseSettings(_ db: Database) throws -> DayCloseSettings {
-        guard let value = try String.fetchOne(db, sql: "SELECT value FROM preference WHERE key = 'dayClose'") else {
-            return DayCloseSettings()
-        }
-        let settings = try JSONDecoder().decode(DayCloseSettings.self, from: Data(value.utf8))
-        guard (0..<1440).contains(settings.closeMinute) else { throw ThreeError.invalid("Choose a time within the day.") }
-        return settings
+        try stored(DayCloseSettings.self, db)
     }
 
     public func setDayCloseSettings(_ settings: DayCloseSettings) throws {
-        guard (0..<1440).contains(settings.closeMinute) else { throw ThreeError.invalid("Choose a time within the day.") }
-        let json = String(decoding: try JSONEncoder().encode(settings), as: UTF8.self)
-        try write { db in
-            try db.execute(sql: "INSERT INTO preference(key, value) VALUES('dayClose', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                           arguments: [json])
-        }
+        try save(settings)
     }
 
     func captureCommitment(_ plan: DayPlan, at now: Date, _ db: Database) throws {
         guard plan.status == .draft, plan.committedAt == nil else { return }
-        let tasks = try liveTasks(plan.id, db).filter { $0.status != .dropped && $0.status != .carried }
+        let tasks = try liveTasks(plan.id, db).filter(\.status.countsTowardPlan)
             .map { CommittedTask(taskId: $0.id, plannedMinutes: $0.blockMinutes) }
         let json = String(decoding: try JSONEncoder().encode(tasks), as: UTF8.self)
         try db.execute(sql: "INSERT INTO planCommitment(planId, capturedAt, tasksJSON) VALUES(?, ?, ?) ON CONFLICT(planId) DO NOTHING",
                        arguments: [plan.id, now, json])
     }
 
-    public func planCommitment(for day: DayKey) throws -> PlanCommitment? {
+    /// The frozen commitment for a day. Internal: only tests read it directly; stats and history read it themselves.
+    func planCommitment(for day: DayKey) throws -> PlanCommitment? {
         try db.read { db in
             guard let plan = try DayPlan.filter(Column("day") == day && Column("deletedAt") == nil).fetchOne(db) else { return nil }
             return try planCommitment(plan.id, db)
@@ -197,7 +192,8 @@ extension Store {
 
     public func dayCloseStatus(for day: DayKey, now: Date = Date(),
                                pendingRecovery: DayCloseRecoveryCheck? = nil) throws -> DayCloseResult {
-        try db.read { try dayCloseStatus(day, now: now, pendingRecovery: pendingRecovery, $0) }
+        try settleExpiredPause(now: now)
+        return try db.read { try dayCloseStatus(day, now: now, pendingRecovery: pendingRecovery, $0) }
     }
 
     private func dayCloseStatus(_ day: DayKey, now: Date, pendingRecovery: DayCloseRecoveryCheck?,
@@ -229,9 +225,10 @@ extension Store {
     @discardableResult
     public func closeDay(_ day: DayKey = .today, now: Date = Date(),
                          pendingRecovery: DayCloseRecoveryCheck? = nil) throws -> DayCloseResult {
-        let outcome = try db.write { try closeDay(day, now: now, pendingRecovery: pendingRecovery, $0) }
-        if outcome.didClose { ChangeSignal.post(databasePath: db.path) }
-        return outcome.result
+        try write(signalIf: { $0.didClose }) { db in
+            try settleExpiredPause(db, now: now)
+            return try closeDay(day, now: now, pendingRecovery: pendingRecovery, db)
+        }.result
     }
 
     private func closeDay(_ day: DayKey, now: Date, pendingRecovery: DayCloseRecoveryCheck?,
@@ -258,12 +255,24 @@ extension Store {
     public func closeEligibleDays(now: Date = Date(), limit: Int = 7, after: DayKey? = nil,
                                   pendingRecovery: DayCloseRecoveryCheck? = nil) throws -> DayCloseBatch {
         guard (1...31).contains(limit) else { throw ThreeError.invalid("Close 1 to 31 days at a time.") }
-        let outcome = try db.write { db in
-            let days = try DayKey.fetchAll(db, sql: """
-                SELECT day FROM dayPlan WHERE status = 'committed' AND deletedAt IS NULL AND day <= ?
-                AND (? IS NULL OR day > ?) AND EXISTS (SELECT 1 FROM task WHERE dayPlanId = dayPlan.id AND deletedAt IS NULL)
-                ORDER BY day LIMIT ?
-                """, arguments: [DayKey(now), after, after, limit + 1])
+        // The app asks once a minute. Answer from a read when nothing would change, so an idle minute opens no
+        // write transaction; only a day that is ready, or a pause past its limit, takes the writer.
+        let quiet = try db.read { db -> DayCloseBatch? in
+            guard try runningSession(db)?.pauseHasExpired(at: now) != true else { return nil }
+            let days = try closeCandidates(now: now, limit: limit, after: after, db)
+            var attempts: [DayCloseAttempt] = []
+            for day in days.prefix(limit) {
+                let status = try dayCloseStatus(day, now: now, pendingRecovery: pendingRecovery, db)
+                if case .ready = status { return nil }
+                attempts.append(DayCloseAttempt(day: day, result: status))
+            }
+            return DayCloseBatch(attempts: attempts, nextAfter: days.count > limit ? attempts.last?.day : nil)
+        }
+        if let quiet { return quiet }
+        return try write(signalIf: { $0.didClose }) { db in
+            // A forgotten pause holds a day open only until its limit.
+            try settleExpiredPause(db, now: now)
+            let days = try closeCandidates(now: now, limit: limit, after: after, db)
             var didClose = false
             let attempts = try days.prefix(limit).map { day in
                 let outcome = try closeDay(day, now: now, pendingRecovery: pendingRecovery, db)
@@ -271,9 +280,16 @@ extension Store {
                 return DayCloseAttempt(day: day, result: outcome.result)
             }
             return (batch: DayCloseBatch(attempts: attempts, nextAfter: days.count > limit ? attempts.last?.day : nil), didClose: didClose)
-        }
-        if outcome.didClose { ChangeSignal.post(databasePath: db.path) }
-        return outcome.batch
+        }.batch
+    }
+
+    /// Committed days up to `now` that still have tasks, oldest first: one more than `limit`, to tell whether more remain.
+    private func closeCandidates(now: Date, limit: Int, after: DayKey?, _ db: Database) throws -> [DayKey] {
+        try DayKey.fetchAll(db, sql: """
+            SELECT day FROM dayPlan WHERE status = 'committed' AND deletedAt IS NULL AND day <= ?
+            AND (? IS NULL OR day > ?) AND EXISTS (SELECT 1 FROM task WHERE dayPlanId = dayPlan.id AND deletedAt IS NULL)
+            ORDER BY day LIMIT ?
+            """, arguments: [DayKey(now), after, after, limit + 1])
     }
 
     public func recentDayCloses(limit: Int = 31) throws -> [DayCloseSummary] {
@@ -308,7 +324,7 @@ extension Store {
         try db.read { try CarryDecision.fetchOne($0, key: taskId) }
     }
 
-    func carrySource(_ id: String, _ db: Database) throws -> (FocusTask, DayPlan) {
+    func carrySource(_ id: String, now: Date, _ db: Database) throws -> (FocusTask, DayPlan) {
         guard let task = try FocusTask.fetchOne(db, key: id), task.deletedAt == nil else { throw ThreeError.noSuchTask(id) }
         guard task.status.isOpen else { throw ThreeError.invalid("Only open tasks can be carried or dismissed.") }
         guard let planId = task.dayPlanId, let plan = try DayPlan.fetchOne(db, key: planId), plan.deletedAt == nil else {
@@ -321,14 +337,21 @@ extension Store {
         return (task, plan)
     }
 
+    /// Reopened work is undecided again, so Carry-over can offer it. An accepted decision stays: its source is
+    /// carried and can't reopen.
+    func clearDismissal(_ taskId: String, _ db: Database) throws {
+        try db.execute(sql: "DELETE FROM carryDecision WHERE sourceTaskId = ? AND decision = ?",
+                       arguments: [taskId, CarryDisposition.dismissed])
+    }
+
     @discardableResult
     public func dismissCarry(_ id: String, now: Date = Date()) throws -> CarryDecision {
-        try write { db in
+        try write(settlingAt: now) { db in
             if let existing = try CarryDecision.fetchOne(db, key: id) {
                 guard existing.decision == .dismissed else { throw ThreeError.invalid("That work has already been accepted.") }
                 return existing
             }
-            var (task, _) = try carrySource(id, db)
+            var (task, _) = try carrySource(id, now: now, db)
             let decision = CarryDecision(sourceTaskId: id, decision: .dismissed, copyTaskId: nil, destinationDay: nil, decidedAt: now)
             try decision.insert(db)
             task.status = .dropped

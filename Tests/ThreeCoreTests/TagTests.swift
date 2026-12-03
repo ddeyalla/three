@@ -41,7 +41,7 @@ private func work(_ store: Store, _ taskId: String, minutes: Int, now: Date = Da
     let store = try Store(url: freshURL())
     let first = try store.addTask(task("Build onboarding", tags: ["Onboarding"]), source: .cli)
     try work(store, first.id, minutes: 25)
-    let carried = try store.pushToTomorrow(first.id)
+    let carried = try store.carry(first.id, to: .dayAfterPlan)
     try store.schedule(carried.id, on: .today)
     try work(store, carried.id, minutes: 30)
     let other = try store.addTask(task("Write release notes", tags: ["onboarding", "launch"]), source: .cli)
@@ -63,8 +63,8 @@ private func work(_ store: Store, _ taskId: String, minutes: Int, now: Date = Da
 @Test func tagNamesIgnoreCaseAndArchivingKeepsTime() throws {
     let store = try Store(url: freshURL())
     let t = try store.addTask(task("Polish settings"), source: .cli)
-    try store.addTag("Settings", to: t.id)
-    try store.addTag("@settings", to: t.id)
+    try store.addTags(["Settings"], to: t.id)
+    try store.addTags(["@settings"], to: t.id)
     #expect(try store.tags().map(\.name) == ["Settings"])
     try work(store, t.id, minutes: 15)
 
@@ -90,7 +90,7 @@ private func work(_ store: Store, _ taskId: String, minutes: Int, now: Date = Da
     let row = try #require(try store.snapshot().tasks.first)
     #expect(row.task.title == "Old task")
     #expect(row.tags.isEmpty)
-    try store.setTags(row.id, ["Legacy", "Cleanup"])
+    try store.addTags(["Legacy", "Cleanup"], to: row.id)
     #expect(try store.snapshot().tasks.first?.tags.map(\.name) == ["Cleanup", "Legacy"])
     #expect(try store.db.read { try Row.fetchAll($0, sql: "PRAGMA foreign_key_check") }.isEmpty)
 }

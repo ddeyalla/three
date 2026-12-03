@@ -67,11 +67,11 @@ private func task(_ title: String, _ minutes: Int = 60, _ category: String = "Co
     let store = try Store(url: freshURL())
     var p = Preferences()
     p.sessionMinutes = 25
-    try store.setPreferences(p)
+    try store.updatePreferences { $0 = p }
     let t = try store.addTask(task("Long one", 120), source: .cli)
     #expect(try store.startFocus(taskId: t.id).plannedSeconds == 25 * 60)
     p.sessionMinutes = 1
-    #expect(throws: ThreeError.invalid("That length is out of range.")) { try store.setPreferences(p) }
+    #expect(throws: ThreeError.invalid("That length is out of range.")) { try store.updatePreferences { $0 = p } }
 }
 
 @Test func categoriesEditAndArchive() throws {
@@ -157,7 +157,7 @@ private func task(_ title: String, _ minutes: Int = 60, _ category: String = "Co
     #expect(inbox == [undated.id])
     #expect(carryover == [left.id])
     #expect(Set(inbox).isDisjoint(with: carryover))
-    try store.carryTask(left.id, to: .today)
+    try store.carry(left.id, to: .day(.today))
     #expect(try store.carryover(before: .today).isEmpty)
     #expect(try store.inbox().map(\.id) == [undated.id])
 }
@@ -178,7 +178,7 @@ private func task(_ title: String, _ minutes: Int = 60, _ category: String = "Co
     let first = try store.addStep(to: t.id, title: "First")
     try store.addStep(to: t.id, title: "Second")
     try store.setStep(first.id, done: true)
-    try store.pushToTomorrow(t.id)
+    try store.carry(t.id, to: .dayAfterPlan)
     let copy = try store.snapshot(for: DayKey.today.adding(days: 1)).tasks[0]
     #expect(copy.steps.map(\.title) == ["First", "Second"])
     #expect(copy.steps.map(\.done) == [true, false])

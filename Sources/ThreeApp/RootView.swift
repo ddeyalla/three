@@ -34,7 +34,7 @@ struct RootView: View {
                 }
                 if !model.setup.onboardingDismissed {
                     SetupIntroduction(openConnect: {
-                        model.settingsTab = .connect
+                        model.navigation.settingsTab = .connect
                         openSettings()
                     }, openSetup: { openSettings() })
                     .padding(Space.lg)
@@ -44,7 +44,7 @@ struct RootView: View {
         }
         .onAppear {
             let open = ProcessInfo.processInfo.environment["THREE_OPEN"]
-            if open == "blocking" { model.settingsTab = .blocking }
+            if open == "blocking" { model.navigation.settingsTab = .blocking }
             if open == "settings" || open == "blocking" { openSettings() }
         }
         .preferredColorScheme(.dark)
@@ -73,7 +73,7 @@ struct TasksPane: View {
                 .padding(.horizontal, Space.lg)
                 .padding(.bottom, Space.lg)
             Group {
-                switch model.destination {
+                switch model.navigation.destination {
                 case .today: TodayList()
                 case .inbox: InboxList()
                 case .upcoming: UpcomingList()
@@ -102,7 +102,7 @@ struct TasksPane: View {
 
     /// One control for every view: words for the three lists, icons for what's done and the tags.
     private var header: some View {
-        ChoiceCapsules(selection: Binding(get: { model.destination }, set: { model.destination = $0 }),
+        ChoiceCapsules(selection: Binding(get: { model.navigation.destination }, set: { model.navigation.destination = $0 }),
                        options: Destination.ordered.map { .init($0, $0.title, symbol: $0.capsuleSymbol) })
         .frame(maxWidth: .infinity, alignment: .leading)
     }

@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- A pause that reaches 15 minutes now ends the session as `stopped` at the 15-minute mark, with that time counted as paused and the task left partial, whether or not Three is open. `three status`, MCP `get_status`, the browser blocker, day close and scheduled planning all agree; `resume` after that reports "Nothing is running." The app no longer shows a stale "Time's up" for a session that ended while it was closed.
+- Replanning a day (`three plan`, MCP `plan_day`) no longer deletes accepted carry-over copies or tasks you marked done without a timer. Only untouched to-do tasks are replaced, so a replan can now be refused when kept tasks fill the five slots.
+- `three done` on the running task ends that task's block without recording a focus rating, as the app and MCP already did; `--note` lands on that block, and is refused, with nothing changed, when the task has no running block, instead of being dropped. A task can't be set to `carried` directly; carry it instead.
+- Scheduling a dropped task onto its own day reopens it. Durations with signed parts such as `1h-30m` are rejected, and `three inbox --json` reports real focused minutes. `three tags rename "my tag"` finds the stored `my-tag`.
+- MCP `resume` and `extend` open Three when it is closed, like the CLI.
+- History and Stats Store queries run about 19 to 35 times faster: day keys no longer build a date formatter on every use, Stats groups events by day, and the hot reads have indexes (migration v13). On the reference fixture a year of History went from 1.7 s to 50 ms in the Store (239 ms through the CLI) and a year of Stats from 6.4 s to 187 ms (408 ms through the CLI), with identical results. MCP still spends most of its time encoding values: 1.7 s and 2.0 s for the same reads.
+- The app reloads once per change instead of twice, and only when the data really changed (migration v14 keeps a data revision).
+- Chrome blocking works again: the native host no longer crashes at launch. Back no longer brings a blocked page back from Chrome's page cache, a very long rule list is trimmed so Chrome still gets a state, and the installed extension is refreshed whenever its files differ, not only on a version change (extension 0.3.2).
+- Two processes opening a brand-new database at once no longer fail, the database is created readable only by you under any `THREE_DB`, and release builds are signed with the hardened runtime.
+- The app no longer opens database write transactions every second while idle; scheduled planning is checked every 30 seconds, and not at all when it is off.
+- Closing a reflection opened with Finish before the block ends no longer silences the block's end. A pause made from the CLI while Three was closed no longer fires a stale "Time's up" banner.
+- Notes typed in a task card just before switching to another task are saved instead of lost, and Chrome setup says when Chrome isn't open instead of pointing at the extension.
+- Chrome's block page does nothing when another site loads it in a frame, and its "not connected" note no longer hides after a quick disconnect.
+
 - Unfinished tasks from earlier days appear only under "Unfinished from earlier days", never also in the Inbox, and can be accepted onto today or any of the next six days.
 - `three done`, `drop`, `push`, `start` and `tomorrow` accept a task id from any open day. A prefix shared across days is refused, closed days explain how to carry the task, and `tomorrow` always lands on tomorrow.
 - `three block add com.apple.Music` makes an app rule. One classifier serves the CLI, MCP and Settings, leans towards website when unsure, and reports the kind it chose; `--app` and `--site` override it.

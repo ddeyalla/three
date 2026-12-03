@@ -62,8 +62,8 @@ struct ListTaskCard: View {
     @State private var editing = false
 
     var body: some View {
-        TaskCard(row: row, selected: model.expandedTaskId == row.id, expanded: model.expandedTaskId == row.id,
-                 onTap: { model.toggleExpanded(row) }, showsMenuButton: false) {
+        TaskCard(row: row, selected: model.navigation.expandedTaskId == row.id, expanded: model.navigation.expandedTaskId == row.id,
+                 onTap: { model.navigation.toggleExpanded(row) }, showsMenuButton: false) {
             HStack(spacing: Space.md) {
                 if hovering, row.task.status.isOpen {
                     let today = model.snapshot.day
@@ -197,18 +197,37 @@ struct DoneList: View {
 /// Every tag with the focus time it has collected, most recently worked first.
 struct TagsList: View {
     @Environment(AppModel.self) private var model
+    /// Read here, off the main thread, only while Tags is shown; nil until the first read lands.
+    @State private var summaries: [TagSummary]?
+
+    private struct ReadKey: Equatable {
+        let revision: Int64
+        let day: DayKey
+    }
 
     var body: some View {
-        PaneList(subtitle: model.tagSummaries.isEmpty ? "Time spent on each thread of work" : "Time spent, all time") {
-            if model.tagSummaries.isEmpty {
-                EmptyNote("Tag a product, project or feature with @name in quick add, like \"Fix signup @onboarding\". Each tag adds up its focus time across days and weeks.")
-            } else {
-                GlassEffectContainer(spacing: Space.sm) {
-                    VStack(spacing: Space.sm) {
-                        ForEach(model.tagSummaries) { TagCard(summary: $0) }
+        PaneList(subtitle: summaries?.isEmpty != false ? "Time spent on each thread of work" : "Time spent, all time") {
+            if let summaries {
+                if summaries.isEmpty {
+                    EmptyNote("Tag a product, project or feature with @name in quick add, like \"Fix signup @onboarding\". Each tag adds up its focus time across days and weeks.")
+                } else {
+                    GlassEffectContainer(spacing: Space.sm) {
+                        VStack(spacing: Space.sm) {
+                            ForEach(summaries) { TagCard(summary: $0) }
+                        }
                     }
                 }
             }
+        }
+        .task(id: ReadKey(revision: model.revision, day: model.snapshot.day)) { await load() }
+    }
+
+    private func load() async {
+        let store = model.store
+        switch await ReportLoad.read({ try await store.loadTagSummaries() }) {
+        case .loaded(let read)?: summaries = read
+        case .failed(let message)?: model.error = message
+        case .loading?, nil: break
         }
     }
 }
@@ -217,11 +236,11 @@ private struct TagCard: View {
     @Environment(AppModel.self) private var model
     let summary: TagSummary
 
-    private var expanded: Bool { model.expandedTaskId == summary.id }
+    private var expanded: Bool { model.navigation.expandedTaskId == summary.id }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.sm) {
-            Button { model.expandedTaskId = expanded ? nil : summary.id } label: {
+            Button { model.navigation.expandedTaskId = expanded ? nil : summary.id } label: {
                 HStack(spacing: Space.md) {
                     VStack(alignment: .leading, spacing: Space.hairline) {
                         Text("@\(summary.tag.name)")

@@ -146,16 +146,12 @@ struct NotchCommands {
     let openMain: () -> Void
 
     func perform(_ action: NotchAction, sessionID: String) {
-        if case .openMain = action {
-            openMain()
-            return
-        }
-        guard let session = currentSession(), session.id == sessionID,
-              session.isRunning, session.kind == .focus else { return }
         switch action {
-        case .pauseResume: togglePause(session)
-        case .finish: finishEarly()
-        case .openMain: break
+        case .openMain: openMain()
+        case .pauseResume, .finish:
+            guard let session = currentSession(), session.id == sessionID,
+                  session.isRunning, session.kind == .focus else { return }
+            if action == .pauseResume { togglePause(session) } else { finishEarly() }
         }
     }
 }
@@ -201,7 +197,8 @@ final class NotchController {
     let surface = NotchSurface()
     private(set) var placement: NotchPlacement?
     private(set) var isVisible = false
-    @ObservationIgnored private unowned let model: AppModel
+    /// Strong: the app delegate owns both this and the model, and the model never refers back.
+    @ObservationIgnored private let model: AppModel
     @ObservationIgnored private let commands: NotchCommands
     @ObservationIgnored private var panel: NotchPanel?
     @ObservationIgnored private var presentation = NotchPresentation()

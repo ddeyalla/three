@@ -4,7 +4,8 @@ import SwiftUI
 
 @MainActor
 final class MenuBarController: NSObject {
-    private unowned let model: AppModel
+    /// Strong: the app delegate owns both this and the model, and the model never refers back.
+    private let model: AppModel
     private let shortcut: GlobalMenuShortcut
     private let openMain: () -> Void
     private let openSettings: () -> Void

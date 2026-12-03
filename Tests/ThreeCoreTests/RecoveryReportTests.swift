@@ -34,7 +34,7 @@ import Testing
         try store.observeRecovery(.ended(.lock), at: instant(1800))
         #expect(review.eligibleSeconds == 900)
         try store.finishFocus(outcome: .progress, rating: .focused, note: "Keep reflection", markTaskDone: false,
-                              breakDecision: .skipped, now: instant(1800).date)
+                              then: .stopSkippingBreak, now: instant(1800).date)
         let newer = try store.startBreak(minutes: 5, now: instant(1900).date)
         let rule = try store.addBlockRule(.domain(BlockDomain(parsing: "example.com")))
         try store.db.write { db in

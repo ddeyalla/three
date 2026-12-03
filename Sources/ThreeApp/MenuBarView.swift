@@ -127,13 +127,13 @@ struct MenuBarView: View {
 
             if !model.setup.onboardingDismissed {
                 SetupIntroduction(openConnect: {
-                    model.settingsTab = .connect
+                    model.navigation.settingsTab = .connect
                     openSettings()
                 }, openSetup: openSettings)
             }
             if case .failed(let message) = model.setup.shortcut.status {
                 Text(message).font(Typo.meta).foregroundStyle(Theme.overrun)
-                Button("Shortcut settings…") { model.settingsTab = .setup; openSettings() }
+                Button("Shortcut settings…") { model.navigation.settingsTab = .setup; openSettings() }
                     .buttonStyle(.plain)
             }
             if let error = model.notificationError {
@@ -204,8 +204,8 @@ private struct BlockingRow: View {
     }
 
     private func openBlockingSettings(chrome: Bool) {
-        model.settingsTab = .blocking
-        if chrome { model.chromeSetupRequested = true }
+        model.navigation.settingsTab = .blocking
+        if chrome { model.navigation.chromeSetupRequested = true }
         openSettings()
         NSApp.activate()
     }

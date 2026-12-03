@@ -179,82 +179,105 @@ public struct StatsReport: Codable, Hashable, Sendable {
 }
 
 extension Store {
-    /// Defaults to 28 civil dates ending today. Reports never read more than 366 dates or write data.
+    /// Defaults to 28 civil dates ending today. Reports never read more than 366 dates, and write nothing but the
+    /// end of a pause past its limit (`settleExpiredPause`), which every timer read persists first.
     public func stats(from: DayKey? = nil, through: DayKey? = nil, now: Date = Date(),
                       calendar: Calendar = .current) throws -> StatsReport {
         let today = DayKey(now, calendar: calendar)
         let through = through ?? today
-        let from = from ?? statsAdding(-27, to: through)
+        let from = from ?? through.adding(days: -27)
         let range = try HistoryRange(from: from, through: through, calendar: calendar)
         guard through <= today else { throw ThreeError.invalid("Statistics cannot include future dates.") }
+        try settleExpiredPause(now: now)
         return try db.read { db in
-            let history = try historyReport(from: from, through: through, now: now, range: range, db: db)
-            let focus = history.days.flatMap(\.sessions).filter { $0.session.kind == .focus }
-            let focusById = Dictionary(uniqueKeysWithValues: history.days.flatMap { day in
-                day.sessions.filter { $0.session.kind == .focus }.map { ($0.id, (day: day.day, session: $0)) }
-            })
-            let focusIds = focus.map(\.id)
-            let eventRows = try SQLRequest<Row>("""
-                SELECT e.at, e.ruleId, e.sessionId, e.action, r.kind AS targetKind, r.value AS targetValue, s.kind AS sessionKind
-                FROM blockEvent e LEFT JOIN blockRule r ON r.id = e.ruleId
-                LEFT JOIN session s ON s.id = e.sessionId
-                WHERE e.sessionId IN \(focusIds)
-                   OR (e.at >= \(range.start) AND e.at < \(range.end) AND (s.id IS NULL OR s.kind <> 'focus'))
-                ORDER BY e.at, e.id
-                """).fetchAll(db)
-            let events = eventRows.map { row -> StatsEvent in
-                let sessionId: String? = row["sessionId"]
-                let linked = sessionId.flatMap { focusById[$0] }
-                let at: Date = row["at"]
-                return StatsEvent(day: linked?.day ?? DayKey(at, calendar: range.calendar),
-                                  ruleId: row["ruleId"], kind: row["targetKind"], target: row["targetValue"],
-                                  isHit: (row["action"] as String) == "blocked", associated: linked != nil,
-                                  unresolvedSession: sessionId != nil && (row["sessionKind"] as String?) == nil,
-                                  tagIds: Set(linked?.session.tags.map(\.id) ?? []))
-            }
-            let commitmentRows = try SQLRequest<Row>("SELECT * FROM planCommitment WHERE planId IN \(history.days.compactMap(\.plan?.id))").fetchAll(db)
-            let commitments = try Dictionary(uniqueKeysWithValues: commitmentRows.map { row in
-                let tasks = try JSONDecoder().decode([CommittedTask].self, from: Data((row["tasksJSON"] as String).utf8))
-                return (row["planId"] as String, PlanCommitment(capturedAt: row["capturedAt"], tasks: tasks))
-            })
-            let taskIds = Set(history.days.flatMap(\.tasks).map(\.id))
-                .union(commitments.values.flatMap(\.tasks).map(\.taskId))
-            let taskRows = try Dictionary(uniqueKeysWithValues: FocusTask.filter(taskIds.contains(Column("id"))).fetchAll(db).map { ($0.id, $0) })
-            let tagsByTask = try self.tags(for: Array(taskIds), db)
-            let doneRows = try SQLRequest<Row>("SELECT id, doneAt FROM task WHERE id IN \(taskIds) AND doneAt IS NOT NULL").fetchAll(db)
-            let doneAt = Dictionary(uniqueKeysWithValues: doneRows.map { ($0["id"] as String, $0["doneAt"] as Date) })
-            let closeRows = try SQLRequest<Row>("SELECT day, summaryJSON FROM dayClose WHERE day IN \(range.days)").fetchAll(db)
-            let closes = try Dictionary(uniqueKeysWithValues: closeRows.map { row in
-                let summary = try JSONDecoder().decode(DayCloseSummary.self, from: Data((row["summaryJSON"] as String).utf8))
-                return (row["day"] as DayKey, summary)
-            })
-            let breaks = try RecordedBreakDecision.filter(focusIds.contains(Column("sessionId"))).fetchAll(db)
-            let evidence = StatsEvidence(commitments: commitments, closes: closes,
-                                         breakDecisions: Dictionary(uniqueKeysWithValues: breaks.map { ($0.sessionId, $0.decision) }),
-                                         tasks: taskRows, tags: tagsByTask)
-            let days = statsDays(history.days, events: events, evidence: evidence, tagId: nil, today: today, doneAt: doneAt, calendar: range.calendar)
-            let metrics = statsMetrics(history.days, events: events, evidence: evidence, tagId: nil)
-            let tags = Dictionary(grouping: tagsByTask.values.flatMap { $0 }, by: \.id)
-                .values.compactMap(\.first).sorted { ($0.name, $0.id) < ($1.name, $1.id) }
-                .map { tag in
-                    StatsTag(tag: tag, metrics: statsMetrics(history.days, events: events, evidence: evidence, tagId: tag.id),
-                             days: statsDays(history.days, events: events, evidence: evidence, tagId: tag.id, today: today, doneAt: doneAt, calendar: range.calendar),
-                             weeks: statsWeeks(history.days, events: events, evidence: evidence, tagId: tag.id, today: today))
-                }
-            return StatsReport(from: from, through: through, takenAt: now, timeZoneIdentifier: history.timeZoneIdentifier,
-                               isPartial: through == today, provenance: StatsProvenance(),
-                               missingData: StatsMissingData(commitmentSnapshotsUnavailable: metrics.legacyCommittedPlanCount > 0, historicalCoverageUnknown: true,
-                                                            blockerCoverageUnknown: true, missingRatingCount: metrics.quality.missingRatingCount,
-                                                            missingTaskReferenceCount: focus.filter { $0.task == nil }.count,
-                                                            missingCategoryReferenceCount: focus.filter { $0.category == nil }.count,
-                                                            unresolvedBlockSessionEventCount: metrics.blocks.unresolvedSessionEventCount,
-                                                            missingBreakDecisionCount: metrics.breaks.missingDecisionCount,
-                                                            missingCompletionTimestampCount: taskRows.values.filter { $0.status == .done && doneAt[$0.id] == nil }.count,
-                                                            committedTasksMissingCurrentReferences: commitments.values.flatMap(\.tasks).filter { taskRows[$0.taskId] == nil }.count),
-                               metrics: metrics, days: days,
-                               weeks: statsWeeks(history.days, events: events, evidence: evidence, tagId: nil, today: today), tags: tags,
-                               streak: statsStreak(days, today: today))
+            try stats(from: from, through: through, today: today, now: now, calendar: calendar, range: range, db: db)
         }
+    }
+
+    /// `stats(from:through:now:calendar:)` read off the caller's thread. Cancelling the calling task interrupts
+    /// the read, so a superseded load stops instead of finishing in the background.
+    public func loadStats(from: DayKey? = nil, through: DayKey? = nil, now: Date = Date(),
+                          calendar: Calendar = .current) async throws -> StatsReport {
+        let today = DayKey(now, calendar: calendar)
+        let through = through ?? today
+        let from = from ?? through.adding(days: -27)
+        let range = try HistoryRange(from: from, through: through, calendar: calendar)
+        guard through <= today else { throw ThreeError.invalid("Statistics cannot include future dates.") }
+        try await settleExpiredPauseInBackground(now: now)
+        return try await db.read { db in
+            try self.stats(from: from, through: through, today: today, now: now, calendar: calendar, range: range, db: db)
+        }
+    }
+
+    private func stats(from: DayKey, through: DayKey, today: DayKey, now: Date, calendar: Calendar,
+                       range: HistoryRange, db: Database) throws -> StatsReport {
+        let history = try historyReport(from: from, through: through, now: now, range: range, db: db)
+        let focus = history.days.flatMap(\.sessions).filter { $0.session.kind == .focus }
+        let focusById = Dictionary(uniqueKeysWithValues: history.days.flatMap { day in
+            day.sessions.filter { $0.session.kind == .focus }.map { ($0.id, (day: day.day, session: $0)) }
+        })
+        let focusIds = focus.map(\.id)
+        let eventRows = try SQLRequest<Row>("""
+            SELECT e.at, e.ruleId, e.sessionId, e.action, r.kind AS targetKind, r.value AS targetValue, s.kind AS sessionKind
+            FROM blockEvent e LEFT JOIN blockRule r ON r.id = e.ruleId
+            LEFT JOIN session s ON s.id = e.sessionId
+            WHERE e.sessionId IN \(focusIds)
+               OR (e.at >= \(range.start) AND e.at < \(range.end) AND (s.id IS NULL OR s.kind <> 'focus'))
+            ORDER BY e.at, e.id
+            """).fetchAll(db)
+        let events = eventRows.map { row -> StatsEvent in
+            let sessionId: String? = row["sessionId"]
+            let linked = sessionId.flatMap { focusById[$0] }
+            let at: Date = row["at"]
+            return StatsEvent(day: linked?.day ?? DayKey(at, calendar: range.calendar),
+                              ruleId: row["ruleId"], kind: row["targetKind"], target: row["targetValue"],
+                              isHit: (row["action"] as String) == "blocked", associated: linked != nil,
+                              unresolvedSession: sessionId != nil && (row["sessionKind"] as String?) == nil,
+                              tagIds: Set(linked?.session.tags.map(\.id) ?? []))
+        }
+        let commitmentRows = try SQLRequest<Row>("SELECT * FROM planCommitment WHERE planId IN \(history.days.compactMap(\.plan?.id))").fetchAll(db)
+        let commitments = try Dictionary(uniqueKeysWithValues: commitmentRows.map { row in
+            let tasks = try JSONDecoder().decode([CommittedTask].self, from: Data((row["tasksJSON"] as String).utf8))
+            return (row["planId"] as String, PlanCommitment(capturedAt: row["capturedAt"], tasks: tasks))
+        })
+        let taskIds = Set(history.days.flatMap(\.tasks).map(\.id))
+            .union(commitments.values.flatMap(\.tasks).map(\.taskId))
+        let taskRows = try Dictionary(uniqueKeysWithValues: FocusTask.filter(taskIds.contains(Column("id"))).fetchAll(db).map { ($0.id, $0) })
+        let tagsByTask = try self.tags(for: Array(taskIds), db)
+        let doneRows = try SQLRequest<Row>("SELECT id, doneAt FROM task WHERE id IN \(taskIds) AND doneAt IS NOT NULL").fetchAll(db)
+        let doneAt = Dictionary(uniqueKeysWithValues: doneRows.map { ($0["id"] as String, $0["doneAt"] as Date) })
+        let closeRows = try SQLRequest<Row>("SELECT day, summaryJSON FROM dayClose WHERE day IN \(range.days)").fetchAll(db)
+        let closes = try Dictionary(uniqueKeysWithValues: closeRows.map { row in
+            let summary = try JSONDecoder().decode(DayCloseSummary.self, from: Data((row["summaryJSON"] as String).utf8))
+            return (row["day"] as DayKey, summary)
+        })
+        let breaks = try RecordedBreakDecision.filter(focusIds.contains(Column("sessionId"))).fetchAll(db)
+        let evidence = StatsEvidence(commitments: commitments, closes: closes,
+                                     breakDecisions: Dictionary(uniqueKeysWithValues: breaks.map { ($0.sessionId, $0.decision) }),
+                                     tasks: taskRows, tags: tagsByTask)
+        let buckets = StatsEventBuckets(events)
+        let days = statsDays(history.days, events: buckets, evidence: evidence, tagId: nil, today: today, doneAt: doneAt, calendar: range.calendar)
+        let metrics = statsMetrics(history.days, events: buckets, evidence: evidence, tagId: nil)
+        let tags = Dictionary(grouping: tagsByTask.values.flatMap { $0 }, by: \.id)
+            .values.compactMap(\.first).sorted { ($0.name, $0.id) < ($1.name, $1.id) }
+            .map { tag in
+                StatsTag(tag: tag, metrics: statsMetrics(history.days, events: buckets, evidence: evidence, tagId: tag.id),
+                         days: statsDays(history.days, events: buckets, evidence: evidence, tagId: tag.id, today: today, doneAt: doneAt, calendar: range.calendar),
+                         weeks: statsWeeks(history.days, events: buckets, evidence: evidence, tagId: tag.id, today: today))
+            }
+        return StatsReport(from: from, through: through, takenAt: now, timeZoneIdentifier: history.timeZoneIdentifier,
+                           isPartial: through == today, provenance: StatsProvenance(),
+                           missingData: StatsMissingData(commitmentSnapshotsUnavailable: metrics.legacyCommittedPlanCount > 0, historicalCoverageUnknown: true,
+                                                        blockerCoverageUnknown: true, missingRatingCount: metrics.quality.missingRatingCount,
+                                                        missingTaskReferenceCount: focus.filter { $0.task == nil }.count,
+                                                        missingCategoryReferenceCount: focus.filter { $0.category == nil }.count,
+                                                        unresolvedBlockSessionEventCount: metrics.blocks.unresolvedSessionEventCount,
+                                                        missingBreakDecisionCount: metrics.breaks.missingDecisionCount,
+                                                        missingCompletionTimestampCount: taskRows.values.filter { $0.status == .done && doneAt[$0.id] == nil }.count,
+                                                        committedTasksMissingCurrentReferences: commitments.values.flatMap(\.tasks).filter { taskRows[$0.taskId] == nil }.count),
+                           metrics: metrics, days: days,
+                           weeks: statsWeeks(history.days, events: buckets, evidence: evidence, tagId: nil, today: today), tags: tags,
+                           streak: statsStreak(days, today: today))
     }
 }
 
@@ -267,6 +290,26 @@ private struct StatsEvent {
     var associated: Bool
     var unresolvedSession: Bool
     var tagIds: Set<String>
+}
+
+/// Events grouped once by report day, and once by tag and day, so each day, week and tag reads only its own events
+/// instead of filtering every event in the range. Within a bucket, events keep their query order.
+private struct StatsEventBuckets {
+    private var byDay: [DayKey: [StatsEvent]] = [:]
+    private var byTag: [String: [DayKey: [StatsEvent]]] = [:]
+
+    init(_ events: [StatsEvent]) {
+        for event in events {
+            byDay[event.day, default: []].append(event)
+            for tagId in event.tagIds { byTag[tagId, default: [:]][event.day, default: []].append(event) }
+        }
+    }
+
+    /// The events on `days` that count for `tagId` (every event when nil).
+    func events(on days: [HistoryDay], tagId: String?) -> [StatsEvent] {
+        let source = tagId.map { byTag[$0] ?? [:] } ?? byDay
+        return days.flatMap { source[$0.day] ?? [] }
+    }
 }
 
 private struct StatsEvidence {
@@ -292,7 +335,7 @@ private func statsQuality(_ sessions: [HistorySession]) -> StatsQuality {
                         focusedShare: StatsRatio(numerator: Double(ratings.filter { $0 == .focused }.count), denominator: Double(ratings.count)))
 }
 
-private func statsMetrics(_ days: [HistoryDay], events: [StatsEvent], evidence: StatsEvidence, tagId: String?) -> StatsMetrics {
+private func statsMetrics(_ days: [HistoryDay], events buckets: StatsEventBuckets, evidence: StatsEvidence, tagId: String?) -> StatsMetrics {
     let sessions = days.flatMap(\.sessions).filter {
         $0.session.kind == .focus && (tagId == nil || $0.tags.contains { $0.id == tagId })
     }
@@ -320,8 +363,8 @@ private func statsMetrics(_ days: [HistoryDay], events: [StatsEvent], evidence: 
     }.reduce(0) { $0 + $1.actualSeconds }
     let plannedSeconds = committedTasks.reduce(0) { $0 + $1.plannedMinutes * 60 }
     let focusSeconds = sessions.reduce(0) { $0 + $1.actualSeconds }
-    let dayIds = Set(days.map(\.day))
-    let includedEvents = events.filter { dayIds.contains($0.day) && (tagId == nil || $0.tagIds.contains(tagId!)) }
+    // Counts only: the result doesn't depend on event order, and a rule's kind and target are the same on every event.
+    let includedEvents = buckets.events(on: days, tagId: tagId)
     let targets = Dictionary(grouping: includedEvents, by: \.ruleId).map { id, events in
         StatsBlockTarget(ruleId: id, kind: events.first?.kind, target: events.first?.target,
                          associatedHits: events.filter { $0.associated && $0.isHit }.count,
@@ -364,7 +407,7 @@ private func statsMetrics(_ days: [HistoryDay], events: [StatsEvent], evidence: 
                         actualToPlanned: StatsRatio(numerator: accuracyFocus, denominator: Double(plannedSeconds)))
 }
 
-private func statsDays(_ days: [HistoryDay], events: [StatsEvent], evidence: StatsEvidence, tagId: String?, today: DayKey,
+private func statsDays(_ days: [HistoryDay], events: StatsEventBuckets, evidence: StatsEvidence, tagId: String?, today: DayKey,
                        doneAt: [String: Date], calendar: Calendar) -> [StatsDay] {
     let metrics = days.map { statsMetrics([$0], events: events, evidence: evidence, tagId: tagId) }
     return days.enumerated().map { index, day in
@@ -383,7 +426,7 @@ private func statsDays(_ days: [HistoryDay], events: [StatsEvent], evidence: Sta
     }
 }
 
-private func statsWeeks(_ days: [HistoryDay], events: [StatsEvent], evidence: StatsEvidence, tagId: String?, today: DayKey) -> [StatsWeek] {
+private func statsWeeks(_ days: [HistoryDay], events: StatsEventBuckets, evidence: StatsEvidence, tagId: String?, today: DayKey) -> [StatsWeek] {
     let grouped = Dictionary(grouping: days, by: { statsWeekStart($0.day) })
     return grouped.keys.sorted().map { first in
         let days = grouped[first]!
@@ -407,22 +450,7 @@ private func statsStreak(_ days: [StatsDay], today: DayKey) -> StatsStreak {
                        isLowerBound: count == scan.count, currentIncompleteDayPreservesPrevious: preserve)
 }
 
-private var statsCivilCalendar: Calendar {
-    var calendar = Calendar(identifier: .gregorian)
-    calendar.timeZone = TimeZone(secondsFromGMT: 0)!
-    return calendar
-}
-
-private func statsCivilDate(_ day: DayKey) -> Date {
-    let components = day.rawValue.split(separator: "-").map { Int($0)! }
-    return statsCivilCalendar.date(from: DateComponents(year: components[0], month: components[1], day: components[2]))!
-}
-
-private func statsAdding(_ count: Int, to day: DayKey) -> DayKey {
-    DayKey(statsCivilCalendar.date(byAdding: .day, value: count, to: statsCivilDate(day))!, calendar: statsCivilCalendar)
-}
-
 private func statsWeekStart(_ day: DayKey) -> DayKey {
-    let weekday = statsCivilCalendar.component(.weekday, from: statsCivilDate(day))
-    return statsAdding(-((weekday + 5) % 7), to: day)
+    let weekday = DayKey.civilCalendar.component(.weekday, from: day.civilDate)
+    return day.adding(days: -((weekday + 5) % 7))
 }

@@ -23,7 +23,7 @@ import Testing
             try db.execute(sql: "UPDATE dayPlan SET status = 'committed', committedAt = ? WHERE id = ?", arguments: [start, task.dayPlanId])
         }
         try old.addStep(to: taskId, title: "Keep this step")
-        try old.addTag("keep", to: taskId)
+        try old.addTags(["keep"], to: taskId)
         try old.db.write { try $0.execute(sql: "UPDATE dayPlan SET day = '2026-1-01'") }
     }
     let store = try Store(url: url)

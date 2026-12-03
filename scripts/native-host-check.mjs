@@ -28,8 +28,8 @@ function frame(body) {
 }
 
 class Host {
-  constructor(argv = [ORIGIN], launcher = null) {
-    this.proc = launcher ? spawn(launcher, argv, { env }) : spawn(three, ['native-host', ...argv], { env });
+  constructor(argv = [ORIGIN], launcher = null, hostEnv = env) {
+    this.proc = launcher ? spawn(launcher, argv, { env: hostEnv }) : spawn(three, ['native-host', ...argv], { env: hostEnv });
     this.pending = Buffer.alloc(0);
     this.frames = [];
     this.read = 0;
@@ -174,6 +174,14 @@ await windows.next('initial state', (m) => m.type === 'state');
 windows.proc.stdin.end();
 assert.equal(await windows.exited, 0);
 check('extra launch arguments are tolerated');
+
+// Chrome starts a host for each profile, all at once. On a database nobody has opened, every one must set it up and run.
+const fresh = { ...process.env, THREE_DB: join(mkdtempSync(join(tmpdir(), 'three-race-')), 'three.sqlite') };
+const racers = Array.from({ length: 6 }, () => new Host([ORIGIN], null, fresh));
+await Promise.all(racers.map((h) => h.next('initial state on a new database', (m) => m.type === 'state', 15000)));
+racers.forEach((h) => h.proc.stdin.end());
+assert.deepEqual(await Promise.all(racers.map((h) => h.exited)), racers.map(() => 0), racers.map((h) => h.stderr).join(''));
+check('six hosts started at once on a new database all set it up and exit 0');
 
 const launcher = join(dirname(three), 'three-native-host');
 if (existsSync(launcher)) {

@@ -121,7 +121,7 @@ private let today = DayKey("2026-11-03")!
     let dropped = try store.addTask(work("Dropped"), day: day, source: .cli)
     try store.setTaskStatus(dropped.id, .dropped)
     let carried = try store.addTask(work("Carried"), day: day, source: .cli)
-    let copy = try store.carryTask(carried.id, to: .today)
+    let copy = try store.carry(carried.id, to: .day(.today))
     #expect(throws: ThreeError.invalid("\"Dropped\" was dropped. Schedule it on a day to reopen it first.")) {
         try store.resolveTask(dropped.id, requireOpen: true)
     }
@@ -139,13 +139,13 @@ private let today = DayKey("2026-11-03")!
     let current = try store.addTask(work("Now"), day: today, source: .cli)
     let future = try store.addTask(work("Later"), day: today.adding(days: 4), source: .cli)
     let tomorrow = today.adding(days: 1)
-    let pastCopy = try store.carryForward(past.id, today: today)
-    let currentCopy = try store.carryForward(current.id, today: today)
-    let futureCopy = try store.carryForward(future.id, today: today)
+    let pastCopy = try store.carry(past.id, to: .tomorrow(today: today))
+    let currentCopy = try store.carry(current.id, to: .tomorrow(today: today))
+    let futureCopy = try store.carry(future.id, to: .tomorrow(today: today))
     let tomorrowIds = try store.snapshot(for: tomorrow).tasks.map(\.id)
     #expect(tomorrowIds.contains(pastCopy.id))
     #expect(tomorrowIds.contains(currentCopy.id))
     #expect(try store.snapshot(for: today.adding(days: 5)).tasks.map(\.id) == [futureCopy.id])
     #expect(try store.snapshot(for: today.adding(days: -3)).tasks.first?.task.status == .carried)
-    #expect(try store.carryForward(past.id, today: today).id == pastCopy.id)
+    #expect(try store.carry(past.id, to: .tomorrow(today: today)).id == pastCopy.id)
 }

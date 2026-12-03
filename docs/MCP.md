@@ -64,22 +64,22 @@ A `?` marks an optional field. All other fields are required unless a row says o
 | `update_task` | `id`, `title?`, `category?`, `block_minutes?`, `notes?` | `{ok:true}`. Other create fields are unsupported for updates. |
 | `remove_task` | `id` | `{ok:true}`. Deletes an untouched task or drops a worked task. Stops its running session. |
 | `move_task` | `id`, `index` | `{ok:true}`. Zero-based integer index at least zero. Larger indices append. |
-| `set_task_status` | `id`, `status`, `note?` | `{ok:true}`. Status is `todo`, `done`, `partial`, `dropped`, or `carried`. `note` replaces task notes. Active status requires `start_focus`. |
-| `carry_task` | `id`, optional `date` | Accepts unfinished work onto a later date, defaulting to the original plan's next day. Preserves metadata, steps, tags and lineage. Marks the original `carried` without moving its sessions. Closed sources are allowed. Repeats return the same copy. Refuses running or reflection-pending sources and full or closed destinations. |
-| `dismiss_carry` | `id` | Durably dismisses unfinished planned work, including a closed source. Creates no task. Repeats return the original decision; prior acceptance conflicts. |
+| `set_task_status` | `id`, `status`, `note?` | `{ok:true}`. Status is `todo`, `done`, `partial`, or `dropped`. `carried` is refused: use `carry_task`, which marks the original carried and creates its copy. `note` replaces task notes. Active status requires `start_focus`. |
+| `carry_task` | `id`, optional `date` | Accepts unfinished work onto a later date, defaulting to the original plan's next day. Preserves metadata, steps, tags and lineage. Marks the original `carried` without moving its sessions. Closed sources are allowed. Repeats return the same copy, and are refused once that copy was removed. Refuses running or reflection-pending sources and full or closed destinations. |
+| `dismiss_carry` | `id` | Durably dismisses unfinished planned work, including a closed source. Creates no task. Repeats return the original decision; prior acceptance conflicts. Reopening the task with `schedule_task` or `set_task_status` clears the dismissal, so it can be carried again. |
 | `get_day_close` | `date` | Frozen close summary, or null if none was recorded. Includes original task outcomes, prospective commitment evidence, focus seconds and recorded break decisions. Read-only. |
 | `close_day` | `date` | Attempts eligible closure. Returns the saved summary, deferral reason or ineligibility reason. Active focus, reflection and recovery defer closure. No forced close or implicit carry. |
 | `schedule_task` | `id`, `date` | `{ok:true}`. Moves a task. Also accepts `date=inbox`. Does not copy it. |
 | `list_categories` | none | Category records, including archived categories. |
 | `upsert_category` | `id?`, `name?`, `color_hex?`, `archived?` | Without `id`, requires `name` and `color_hex` and returns a new active category. With `id`, edits the existing category and returns `{ok:true}`. Colors use `#RRGGBB`. Cannot archive the last active category. |
 | `start_focus` | `task_id?`, `minutes?` | The new session record. Without ID, uses the next open task today. Minutes range from 1 through 480. Store defaults apply when omitted. |
-| `pause` | none | `{ok:true}`. Repeating pause on a paused timer is harmless. |
-| `resume` | none | `{ok:true}`. Repeating resume on an unpaused timer is harmless. |
+| `pause` | none | `{ok:true}`. Repeating pause on a paused timer is harmless. A pause that reaches 15 minutes ends the session as `stopped` at that mark, with the task left partial, as `stop` would. |
+| `resume` | none | `{ok:true}`. Repeating resume on an unpaused timer is harmless. After a pause has reached 15 minutes the session has ended, and `resume` reports "Nothing is running." |
 | `stop` | none | `{ok:true}`. Ends a timer without reflection. A focused task becomes partial. |
 | `extend` | `minutes` | `{ok:true}`. Adds 1 through 480 minutes. An overrun extends from now. |
 | `start_break` | `minutes?` | The new break session. Explicit minutes range from 1 through 120. |
 | `finish_focus` | `outcome`, `rating`, `mark_task_done`, `note?` | `{ok:true}`. Outcome is `done`, `progress`, or `stuck`. Rating is 1, 2, or 3. `mark_task_done` is a boolean. Records reflection and ends focus without continuation. |
-| `get_status` | none | The running timer summary or `null`. Includes `remainingSeconds`, which is negative during overrun. |
+| `get_status` | none | The running timer summary or `null`. Includes `remainingSeconds`, which is negative during overrun. `null` once a pause has reached 15 minutes. |
 | `get_recovery` | none | Shared `RecoveryStatus` with an optional observing gap, pending reviews, affected sessions, saved eligible trim seconds, and sorted unresolved session IDs. Read-only. Manual channel only. |
 | `decide_recovery` | `id`, `decision` | Shared `RecoveryGap` after explicit `keep` or `trim`. Requires an exact gap UUID with its original spelling. The first durable decision wins, including contradictory retries. Trim refuses an unreliable clock or an interruption still being observed. Corrects only the saved affected sessions. Manual channel only. |
 | `get_carryover` | `date` | Task rows for unfinished planned tasks before the given date, oldest day first. Undated inbox tasks are excluded. Reads do not move tasks. Closed-day work remains read-only. |
@@ -92,7 +92,7 @@ A `?` marks an optional field. All other fields are required unless a row says o
 
 The five-task ceiling counts every live task except dropped and carried tasks. The Store checks additions, moves between days, carry-over, replanning, and status changes inside write transactions. Dropping a task frees a slot. Reopening it requires another free slot. A carried task cannot reopen because its copy already exists.
 
-A draft `plan_day` refuses committed and closed plans before changing rows. Explicit `commit=true` replanning can replace untouched tasks on a committed day, while tasks with session history remain. Those retained tasks count toward five. A closed day cannot be edited or reopened. Starting focus commits a draft. Only one timer runs at a time. A focus start can end an existing break, but cannot replace another focus session.
+A draft `plan_day` refuses committed and closed plans before changing rows. Explicit `commit=true` replanning can replace untouched tasks on a committed day. Untouched means `todo`, with no session history, and not an accepted carry-over copy. Every other task remains: worked, done, partial, dropped and carried tasks, and carried-in copies. Retained tasks other than dropped and carried ones count toward five. A closed day cannot be edited or reopened. Starting focus commits a draft. Only one timer runs at a time. A focus start can end an existing break, but cannot replace another focus session.
 
 An upgrade normalizes date spellings accepted by older CLI versions. If two stored spellings identify one day, it retains the canonical plan ID when possible and merges tasks without losing sessions, steps, or tags. The more restrictive live plan status wins. A historical collision can expose more than five existing tasks. No task is discarded or moved automatically, and new admissions remain blocked until there is room. Removing a carried original is refused so its copied work cannot be duplicated by reopening it. Checklist and tag edits also respect closed and deleted tasks.
 
@@ -114,6 +114,8 @@ A day object contains `date`, `plan`, `tasks`, `sessions`, `running`, `runningTa
 
 `get_status` returns `id`, `kind`, optional `taskId`, `startedAt`, `plannedEnd`, `paused`, and `remainingSeconds`. A session returned by history or a timer mutation contains the Store session fields, including optional `outcome`, `focusRating`, `note`, and the `reflectionPending` flag.
 
+Reads that report the timer or sessions (`get_today`, `get_day`, `get_status`, `get_block_status`, `get_history`, `get_history_report` and `get_stats`) first persist the end of a pause that has passed 15 minutes, as `stop` would. That is the only write they make, and only when such a pause exists.
+
 `get_recovery` returns the existing Core `RecoveryStatus`. `observing` is omitted when no interruption is open. `reviews` contains ordered `{gap,sessions}` records. Each session review contains the complete `session`, optional `taskTitle`, and saved `eligibleSeconds`. `unresolvedSessionIDs` is a sorted array. Gap states are `observing`, `review`, `notRequired`, `kept`, and `trimmed`. A decision returns the gap with its saved state and optional `decidedAt`. An unknown gap fails with `invalid_input`. A retry on a settled gap returns its original result. A `notRequired` gap stays unchanged. Status reads neither close an observing gap nor decide it.
 
 The human CLI exposes the same results through `three recovery --json` and `three recovery-decide ID --decision keep|trim --json`. Decisions have no default. Keep preserves recorded work. Trim subtracts the saved eligible absence once through `Session.elapsed`, so History, Stats, and task totals share the correction. An ended session stays ended. A newer timer stays unchanged. Unresolved recovery defers day-close at the Store boundary. Native sleep and lock observation belongs to the app. No public MCP tool or CLI command simulates physical events.
@@ -127,7 +129,7 @@ Tool failures return `isError=true` with one text item containing `{code,message
 | Code | Meaning |
 |---|---|
 | `invalid_input` | A field has the wrong type or value, a required field is missing, an unknown field is present, or a lifecycle guard refuses the change. |
-| `too_many_tasks` | The write would exceed five counted tasks. |
+| `too_many_tasks` | The write would exceed five counted tasks. When a `plan_day` replan fails because the tasks it keeps already use slots, the message says how many it keeps and how many new tasks still fit. |
 | `no_such_task` | The exact task ID is missing or deleted. |
 | `no_such_category` | The category does not exist. |
 | `no_running_session` | The timer operation has no applicable running session. |

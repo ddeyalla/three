@@ -26,7 +26,7 @@ public enum RecoveryState: String, Codable, DatabaseValueConvertible, Sendable {
     case observing, review, notRequired, kept, trimmed
 }
 
-public enum RecoveryDecision: Sendable { case keep, trim }
+public enum RecoveryDecision: String, CaseIterable, Codable, Sendable { case keep, trim }
 
 public struct RecoveryGap: Codable, Equatable, Identifiable, FetchableRecord, PersistableRecord, Sendable {
     public static let databaseTableName = "recoveryGap"
@@ -156,6 +156,8 @@ extension Store {
             throw ThreeError.invalid("Recovery needs a valid timestamp and clock identity.")
         }
         return try write { db in
+            // A pause that ran out before this gap began ended before it, so it must not join the gap.
+            if case .began = event { try settleExpiredPause(db, now: instant.date) }
             let gap = try observingRecovery(db)
             switch event {
             case .began(let source):

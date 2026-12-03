@@ -3,6 +3,8 @@ import GRDB
 
 public enum ThreeError: LocalizedError, Equatable {
     case tooManyTasks
+    /// A replan would pass the cap because the tasks it keeps already use `kept` slots.
+    case replanFull(kept: Int)
     case noSuchTask(String)
     case noSuchCategory(String)
     case noRunningSession
@@ -13,6 +15,10 @@ public enum ThreeError: LocalizedError, Equatable {
     public var errorDescription: String? {
         switch self {
         case .tooManyTasks: "A day holds at most \(Rules.maxTasks) tasks. Drop one first."
+        case .replanFull(let kept):
+            "A day holds at most \(Rules.maxTasks) tasks, and this replan keeps \(kept) \(kept == 1 ? "task" : "tasks") that "
+                + "\(kept == 1 ? "was" : "were") worked on, finished or carried in. "
+                + (kept < Rules.maxTasks ? "Plan at most \(Rules.maxTasks - kept) new ones." : "Drop one before adding more.")
         case .noSuchTask(let id): "No task matches \"\(id)\"."
         case .noSuchCategory(let name): "No category named \"\(name)\"."
         case .noRunningSession: "Nothing is running."
@@ -51,7 +57,18 @@ public final class Store: @unchecked Sendable {
 
     /// `upTo` stops at a named migration, so tests can build an old database and migrate it.
     init(url: URL, upTo migration: String?) throws {
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // Owner-only wherever THREE_DB points, not only under ~/Library. Folders that already exist keep their mode,
+        // and SQLite gives the -wal and -shm files the database file's mode.
+        let fm = FileManager.default
+        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
+                               attributes: [.posixPermissions: 0o700])
+        // Creating the file, switching it to WAL and migrating all race when two processes open a new database
+        // at once (Chrome can start two hosts): GRDB's migrator reads applied migrations outside its transaction.
+        let lock = try Self.lockForSetup(beside: url)
+        defer { close(lock) }
+        if !fm.fileExists(atPath: url.path) {
+            fm.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        }
         var config = Configuration()
         config.busyMode = .timeout(5)
         db = try DatabasePool(path: url.path, configuration: config)
@@ -66,6 +83,20 @@ public final class Store: @unchecked Sendable {
                 }
             }
         }
+    }
+
+    /// Holds an exclusive lock on a file beside the database until the returned descriptor is closed.
+    private static func lockForSetup(beside url: URL) throws -> Int32 {
+        let fd = open(url.path + "-setup.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        while flock(fd, LOCK_EX) != 0 {
+            guard errno == EINTR else {
+                let code = POSIXErrorCode(rawValue: errno) ?? .EIO
+                close(fd)
+                throw POSIXError(code)
+            }
+        }
+        return fd
     }
 
     private static var migrator: DatabaseMigrator {
@@ -338,7 +369,61 @@ public final class Store: @unchecked Sendable {
                 t.primaryKey(["gapId", "sessionId"])
             }
         }
+        // Indexes only, for reads that run on every reload and every 15 seconds; no table or row changes. Partial
+        // indexes hold just the small open sets (running or unreviewed focus, open exceptions, unclosed plans), so
+        // finding them stays cheap however long the history grows. A read whose order the new plans could change
+        // states that order itself (ORDER BY ... rowid), so results match what the old table scans returned.
+        m.registerMigration("v13-read-indexes") { db in
+            // Stats: events linked to the report's focus sessions, and the others by when they happened.
+            try db.execute(sql: "CREATE INDEX blockEvent_session ON blockEvent(sessionId) WHERE sessionId IS NOT NULL")
+            try db.execute(sql: "CREATE INDEX blockEvent_at ON blockEvent(at)")
+            // blockStatus: today's hits per rule, answered from the index alone.
+            try db.execute(sql: "CREATE INDEX blockEvent_blocked_at ON blockEvent(at, ruleId) WHERE action = 'blocked'")
+            // blockPolicy: exceptions still open.
+            try db.execute(sql: "CREATE INDEX blockEvent_open_exception ON blockEvent(expiresAt) WHERE action = 'unblocked'")
+            // deferredReflections.
+            try db.execute(sql: "CREATE INDEX session_reflection_pending ON session(endedAt, id) WHERE reflectionPending = 1")
+            // dayCloseStatus: running or unreviewed focus that keeps a day open.
+            try db.execute(sql: "CREATE INDEX session_unsettled ON session(startedAt) WHERE endedAt IS NULL OR reflectionPending = 1")
+            // closeEligibleDays.
+            try db.execute(sql: "CREATE INDEX dayPlan_committed_open ON dayPlan(day) WHERE status = 'committed' AND deletedAt IS NULL")
+            // logbook.
+            try db.execute(sql: "CREATE INDEX task_done_at ON task(doneAt) WHERE status = 'done' AND deletedAt IS NULL")
+        }
+        // One counter that moves whenever data changes, so a reader can tell "already loaded this" from a change
+        // signal, which carries no payload. Triggers keep it in the file itself, so every writer bumps it: this
+        // binary, the native host, and an older installed helper that predates it. A browser heartbeat (seenAt
+        // alone) is deliberately silent and doesn't move it. A future migration that rebuilds one of these tables
+        // must recreate its triggers.
+        m.registerMigration("v14-data-revision") { db in
+            try db.execute(sql: "CREATE TABLE dataRevision (id INTEGER PRIMARY KEY CHECK (id = 1), value INTEGER NOT NULL)")
+            try db.execute(sql: "INSERT INTO dataRevision (id, value) VALUES (1, 0)")
+            let bump = "BEGIN UPDATE dataRevision SET value = value + 1 WHERE id = 1; END"
+            for table in Store.revisionTables {
+                for event in ["INSERT", "UPDATE", "DELETE"] {
+                    try db.execute(sql: "CREATE TRIGGER \(table)_revision_\(event.lowercased()) AFTER \(event) ON \(table) \(bump)")
+                }
+            }
+            try db.execute(sql: "CREATE TRIGGER browserClient_revision_insert AFTER INSERT ON browserClient \(bump)")
+            try db.execute(sql: "CREATE TRIGGER browserClient_revision_delete AFTER DELETE ON browserClient \(bump)")
+            try db.execute(sql: """
+                CREATE TRIGGER browserClient_revision_update AFTER UPDATE OF extensionVersion, hostAccess, connectedAt
+                ON browserClient \(bump)
+                """)
+        }
         return m
+    }
+
+    /// Every table whose rows the app shows, except browserClient, whose triggers skip heartbeats.
+    static let revisionTables = [
+        "category", "dayPlan", "task", "session", "step", "preference", "tag", "taskTag", "blockRule", "focusWindow",
+        "blockEvent", "planningRun", "planCommitment", "dayClose", "carryDecision", "breakDecision", "recoveryGap",
+        "recoveryImpact",
+    ]
+
+    /// Moves on every committed data change from any process. Equal values mean nothing changed in between.
+    public func dataRevision() throws -> Int64 {
+        try db.read { try Int64.fetchOne($0, sql: "SELECT value FROM dataRevision WHERE id = 1") ?? 0 }
     }
 
     private static func canonicalizePlanDates(_ db: Database) throws {

@@ -37,24 +37,23 @@ struct HistoryView: View {
     @State private var month = Date()
     @State private var selectedDay: DayKey?
     @State private var refresh = 0
-    @State private var state = LoadState.loading
+    @State private var state = ReportLoad<HistoryReport>.loading
 
-    private enum LoadState {
-        case loading
-        case loaded(HistoryReport)
-        case failed(String)
-    }
 
+    /// Changes only when data changes, the month or day turns, or Try Again is pressed; not on every reload.
     private struct ReadKey: Equatable {
         let month: String
-        let revision: Date
+        let revision: Int64
+        let day: DayKey
         let refresh: Int
     }
 
     private var range: HistoryMonth? { HistoryMonth(containing: month) }
     private var monthKey: String { range?.key ?? "unavailable" }
     private var isThisMonth: Bool { HistoryMonth(containing: Date())?.key == monthKey }
-    private var readKey: ReadKey { ReadKey(month: monthKey, revision: model.snapshot.takenAt, refresh: refresh) }
+    private var readKey: ReadKey {
+        ReadKey(month: monthKey, revision: model.revision, day: model.snapshot.day, refresh: refresh)
+    }
 
     var body: some View {
         HStack(alignment: .top, spacing: 0) {
@@ -156,7 +155,7 @@ struct HistoryView: View {
                         } label: {
                             VStack(alignment: .leading, spacing: Space.xs) {
                                 HStack {
-                                    Text(historyDayTitle(day.day)).font(Typo.body)
+                                    Text(Format.historyDay(day.day)).font(Typo.body)
                                     Spacer(minLength: Space.sm)
                                     Text(Format.duration(day.totals.focusSeconds))
                                         .font(Typo.body)
@@ -223,15 +222,8 @@ struct HistoryView: View {
         if selectedDay.map({ String($0.rawValue.prefix(7)) != monthKey }) == true { selectedDay = nil }
         // Refresh in place; only a new month (or a failure) shows the spinner.
         if case .loaded(let shown) = state, shown.from == from {} else { state = .loading }
-        do {
-            let report = try await Task.detached(priority: .userInitiated) {
-                try store.historyReport(from: from, through: through, calendar: calendar)
-            }.value
-            guard !Task.isCancelled else { return }
-            state = .loaded(report)
-        } catch {
-            guard !Task.isCancelled else { return }
-            state = .failed(error.localizedDescription)
+        if let read = await ReportLoad.read({ try await store.loadHistoryReport(from: from, through: through, calendar: calendar) }) {
+            state = read
         }
     }
 }
@@ -291,7 +283,7 @@ private struct HistoryDayDetail: View {
         VStack(alignment: .leading, spacing: Space.xl) {
             VStack(alignment: .leading, spacing: Space.sm) {
                 HStack {
-                    Text(historyDayTitle(day.day, full: true))
+                    Text(Format.historyDay(day.day, full: true))
                         .font(Typo.focus)
                     Spacer()
                     if closed {
@@ -462,16 +454,4 @@ private struct HistorySessionDetail: View {
         case nil: "Focus rating unavailable"
         }
     }
-}
-
-func historyDayTitle(_ day: DayKey, full: Bool = false) -> String {
-    let formatter = DateFormatter()
-    formatter.calendar = Calendar(identifier: .gregorian)
-    formatter.locale = Locale(identifier: "en_US_POSIX")
-    formatter.timeZone = TimeZone(secondsFromGMT: 0)
-    formatter.dateFormat = "yyyy-MM-dd"
-    let date = formatter.date(from: day.rawValue)!
-    formatter.locale = .current
-    formatter.setLocalizedDateFormatFromTemplate(full ? "EEEE MMMM d yyyy" : "EEE d")
-    return formatter.string(from: date)
 }

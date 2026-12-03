@@ -9,7 +9,7 @@ struct DayTimelineView: View {
     var body: some View {
         ScrollView {
             DayTimelineGrid()
-                .padding(.vertical, 24)
+                .padding(.vertical, Space.xl)
         }
         .scrollPosition($position)
         // Put now 40% down once the viewport has a real size, and again each new day.
@@ -22,7 +22,7 @@ struct DayTimelineView: View {
     }
 
     private func scrollToNow() {
-        let y = DayTimelineGrid.offset(of: model.now, day: model.snapshot) + 24
+        let y = DayTimelineGrid.offset(of: model.now, day: model.snapshot) + Space.xl
         position.scrollTo(y: max(0, y - viewport * 0.4))
     }
 }
@@ -33,60 +33,62 @@ struct DayTimelineGrid: View {
     private let hourHeight = DayTimelineGrid.hourHeight
     private let gutter: CGFloat = 60
 
-    private static let hourHeight: CGFloat = 60
+    private nonisolated static let hourHeight: CGFloat = 60
 
-    private var hours: ClosedRange<Int> { Self.hours(model.snapshot, now: model.now) }
+    /// The hours shown and where each instant sits, worked out once per update: the clock ticks every second, and
+    /// every row, block and the now line place themselves from it.
+    private struct Layout {
+        let hours: ClosedRange<Int>
+        let dayStart: Date
 
-    private static func hours(_ snap: DaySnapshot, now: Date) -> ClosedRange<Int> {
-        let cal = Calendar.current
-        let sessionHours = snap.sessions.map { cal.component(.hour, from: $0.startedAt) }
-        return min(7, sessionHours.min() ?? 7, cal.component(.hour, from: now))...23
+        init(_ snap: DaySnapshot, now: Date) {
+            let cal = Calendar.current
+            let sessionHours = snap.sessions.map { cal.component(.hour, from: $0.startedAt) }
+            hours = min(7, sessionHours.min() ?? 7, cal.component(.hour, from: now))...23
+            dayStart = cal.date(bySettingHour: hours.lowerBound, minute: 0, second: 0, of: snap.day.startDate)!
+        }
+
+        var height: CGFloat { CGFloat(hours.count) * DayTimelineGrid.hourHeight }
+
+        func y(_ date: Date) -> CGFloat {
+            CGFloat(date.timeIntervalSince(dayStart) / 3600) * DayTimelineGrid.hourHeight
+        }
     }
 
     /// Where `date` sits in the grid, for scrolling to it.
     static func offset(of date: Date, day snap: DaySnapshot) -> CGFloat {
-        let start = Calendar.current.date(bySettingHour: hours(snap, now: date).lowerBound, minute: 0, second: 0, of: snap.day.startDate)!
-        return CGFloat(date.timeIntervalSince(start) / 3600) * hourHeight
+        Layout(snap, now: date).y(date)
     }
 
     var body: some View {
+        let layout = Layout(model.snapshot, now: model.now)
         ZStack(alignment: .topLeading) {
-            grid
-            blocks
-            nowLine
+            grid(layout)
+            blocks(layout)
+            nowLine(layout)
         }
-        .frame(maxWidth: .infinity, minHeight: height, maxHeight: height, alignment: .topLeading)
-        .padding(.trailing, 24)
+        .frame(maxWidth: .infinity, minHeight: layout.height, maxHeight: layout.height, alignment: .topLeading)
+        .padding(.trailing, Space.xl)
     }
 
-    private var height: CGFloat { CGFloat(hours.count) * hourHeight }
-
-    private var dayStart: Date {
-        Calendar.current.date(bySettingHour: hours.lowerBound, minute: 0, second: 0, of: model.snapshot.day.startDate)!
-    }
-
-    private func y(_ date: Date) -> CGFloat {
-        CGFloat(date.timeIntervalSince(dayStart) / 3600) * hourHeight
-    }
-
-    private var grid: some View {
-        let nowY = y(model.now)
-        return ForEach(Array(hours), id: \.self) { h in
+    private func grid(_ layout: Layout) -> some View {
+        let nowY = layout.y(model.now)
+        return ForEach(Array(layout.hours), id: \.self) { h in
             let date = Calendar.current.date(bySettingHour: h, minute: 0, second: 0, of: model.snapshot.day.startDate)!
-            HStack(spacing: 8) {
+            HStack(spacing: Space.sm) {
                 Text(date.formatted(.dateTime.hour()))
                     .font(Typo.meta)
                     .monospacedDigit()
                     .foregroundStyle(.tertiary)
                     .frame(width: gutter - 8, alignment: .trailing)
-                    .opacity(abs(y(date) - nowY) < 12 ? 0 : 1)
+                    .opacity(abs(layout.y(date) - nowY) < 12 ? 0 : 1)
                 Rectangle().fill(.white.opacity(0.06)).frame(height: 1)
             }
-            .offset(y: y(date) - 7)
+            .offset(y: layout.y(date) - 7)
         }
     }
 
-    private var blocks: some View {
+    private func blocks(_ layout: Layout) -> some View {
         let byTask = Dictionary(uniqueKeysWithValues: model.snapshot.tasks.map { ($0.id, $0) })
         return ZStack(alignment: .topLeading) {
             ForEach(model.snapshot.tasks.filter { row in
@@ -96,14 +98,14 @@ struct DayTimelineGrid: View {
                     .strokeBorder(row.category.color.opacity(0.4), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
                     .frame(height: CGFloat(row.task.blockMinutes) / 60 * hourHeight)
                     .padding(.leading, gutter + 2)
-                    .offset(y: y(row.task.scheduledStart!))
+                    .offset(y: layout.y(row.task.scheduledStart!))
             }
             if let running = model.running, !running.isPaused, running.plannedEnd > model.now {
                 RoundedRectangle(cornerRadius: 6)
                     .strokeBorder(model.accent.opacity(0.4), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
                     .frame(height: CGFloat(running.plannedEnd.timeIntervalSince(running.startedAt) / 3600) * hourHeight)
                     .padding(.leading, gutter + 2)
-                    .offset(y: y(running.startedAt))
+                    .offset(y: layout.y(running.startedAt))
             }
             ForEach(model.snapshot.sessions) { s in
                 let row = s.taskId.flatMap { byTask[$0] }
@@ -111,23 +113,23 @@ struct DayTimelineGrid: View {
                 SessionBlock(session: s, row: row, now: model.now,
                              height: max(3, CGFloat(end.timeIntervalSince(s.startedAt) / 3600) * hourHeight - 1))
                     .padding(.leading, gutter + 2)
-                    .offset(y: y(s.startedAt))
+                    .offset(y: layout.y(s.startedAt))
             }
         }
     }
 
-    private var nowLine: some View {
+    private func nowLine(_ layout: Layout) -> some View {
         HStack(spacing: 0) {
             Text(Format.time(model.now))
                 .font(Typo.meta)
                 .monospacedDigit()
                 .foregroundStyle(Theme.now)
                 .frame(width: gutter - 8, alignment: .trailing)
-                .padding(.trailing, 4)
+                .padding(.trailing, Space.xs)
             Circle().fill(Theme.now).frame(width: 7, height: 7)
             Rectangle().fill(Theme.now).frame(height: 1)
         }
-        .offset(y: y(model.now) - 7)
+        .offset(y: layout.y(model.now) - 7)
         .accessibilityHidden(true)
     }
 }

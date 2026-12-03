@@ -5,42 +5,27 @@ import ThreeCore
 /// A small floating glass panel, centred over the app. Never full-screen, never modal.
 @MainActor
 final class ReflectionPanelController {
-    private unowned let model: AppModel
+    /// The panel's view for a presentation, with the app's environment. Set once by AppModel.
+    var content: (ReflectionPresentation) -> AnyView = { _ in AnyView(EmptyView()) }
     private var panel: NSPanel?
-
-    init(model: AppModel) { self.model = model }
 
     func show(_ presentation: ReflectionPresentation, takeFocus: Bool) {
         let panel = self.panel ?? makePanel()
         self.panel = panel
-        let host = NSHostingView(rootView: ReflectionView(presentation: presentation, dismiss: { [weak self] in self?.model.closeReflection() })
-            .environment(model))
-        // Clip to the glass shape so no square corners or shadow show around it.
-        host.wantsLayer = true
-        host.layer?.cornerRadius = Radius.panel
-        host.layer?.cornerCurve = .continuous
-        host.layer?.masksToBounds = true
-        panel.contentView = host
+        panel.contentView = GlassPanel.host(content(presentation))
         panel.setContentSize(panel.contentView!.fittingSize)
         // Centred over the main window when it's on screen, else the middle of the screen.
         let main = NSApp.windows.first { $0.title == "Three" && $0.isVisible && !$0.isMiniaturized && $0.isOnActiveSpace }
         guard let area = main?.frame ?? NSScreen.main?.visibleFrame else { return }
         let size = panel.frame.size
         let target = NSPoint(x: area.midX - size.width / 2, y: area.midY - size.height / 2)
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        panel.setFrameOrigin(NSPoint(x: target.x, y: target.y - (reduceMotion ? 0 : 10)))
-        panel.alphaValue = 0
-        if takeFocus {
-            panel.makeKeyAndOrderFront(nil)
-        } else {
-            // An automatic prompt must not take keystrokes from another app.
-            panel.orderFrontRegardless()
-        }
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.24
-            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1)
-            panel.animator().alphaValue = 1
-            panel.animator().setFrameOrigin(target)
+        GlassPanel.rise(panel, to: target) {
+            if takeFocus {
+                panel.makeKeyAndOrderFront(nil)
+            } else {
+                // An automatic prompt must not take keystrokes from another app.
+                panel.orderFrontRegardless()
+            }
         }
     }
 
@@ -53,22 +38,10 @@ final class ReflectionPanelController {
     }
 
     private func makePanel() -> NSPanel {
-        let panel = KeyablePanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
-                                 backing: .buffered, defer: false)
-        panel.level = .floating
-        panel.title = "Reflection"
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.isMovableByWindowBackground = true
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        panel.hidesOnDeactivate = false
+        let panel = KeyablePanel()
+        GlassPanel.configure(panel, title: "Reflection")
         return panel
     }
-}
-
-class KeyablePanel: NSPanel {
-    override var canBecomeKey: Bool { true }
 }
 
 struct ReflectionView: View {
@@ -80,11 +53,14 @@ struct ReflectionView: View {
     @State private var rating: FocusRating = .okay
     @State private var note = ""
     @State private var nextId: String?
+    /// Read when the panel opens and once a minute after, not on every second's redraw.
+    @State private var breakMinutes: Int
     @FocusState private var noteFocused: Bool
 
-    init(presentation: ReflectionPresentation, dismiss: @escaping () -> Void) {
+    init(presentation: ReflectionPresentation, breakMinutes: Int, dismiss: @escaping () -> Void) {
         self.presentation = presentation
         self.dismiss = dismiss
+        _breakMinutes = State(initialValue: breakMinutes)
         _outcome = State(initialValue: presentation.session.outcome ?? .progress)
         _rating = State(initialValue: presentation.session.focusRating ?? .okay)
         _note = State(initialValue: presentation.session.note ?? "")
@@ -96,8 +72,6 @@ struct ReflectionView: View {
     }
 
     private var next: TaskRow? { candidates.first { $0.id == nextId } ?? candidates.first }
-
-    private var breakMinutes: Int { (try? model.store.suggestedBreakMinutes()) ?? model.snapshot.preferences.shortBreakMinutes }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.xl) {
@@ -127,6 +101,10 @@ struct ReflectionView: View {
         .onChange(of: rating) { model.reflectionActivity(note: note) }
         .onChange(of: nextId) { model.reflectionActivity(note: note) }
         .onChange(of: note) { model.reflectionActivity(note: note) }
+        // The block keeps counting while the panel is open, so the suggestion can reach the long break.
+        .onChange(of: Int(model.now.timeIntervalSinceReferenceDate / 60)) {
+            if !presentation.isSaved { breakMinutes = model.suggestedBreakMinutes() }
+        }
     }
 
     private var header: some View {
@@ -186,7 +164,7 @@ struct ReflectionView: View {
                     }
                     .disabled(next.task.blockMinutes <= 5)
                     if next.id != model.running?.taskId {
-                        Button("Push to tomorrow") { model.perform { try model.store.pushToTomorrow(next.id) } }
+                        Button("Push to tomorrow") { model.perform { try model.store.carry(next.id, to: .dayAfterPlan) } }
                     }
                 } label: {
                     Image(systemName: "ellipsis")
@@ -247,20 +225,21 @@ struct ReflectionView: View {
                 .foregroundStyle(.secondary)
                 .help("Keep this block going")
                 Spacer(minLength: Space.sm)
-                Button("Skip break") { finish(then: next.map { .task($0.id) } ?? .stop, breakDecision: .skipped) }
+                Button("Skip break") { finish(then: next.map { .startTask($0.id) } ?? .stopSkippingBreak) }
                     .buttonStyle(.glass)
                     .help(next.map { "Start \($0.task.title) now" } ?? "End this block")
-                Button("Start \(breakMinutes)m break") { finish(then: .break) }
+                Button("Start \(breakMinutes)m break") { finish(then: .takeBreak) }
                     .buttonStyle(.primary(model.accent))
                     .keyboardShortcut(.defaultAction)
             }
         }
     }
 
-    private func finish(then continuation: FocusContinuation, breakDecision: BreakDecision? = nil) {
+    private func finish(then ending: FocusEnding) {
         if model.perform({
+            // The minutes on the Start break button, so the break that starts is the one it named.
             try model.store.finishFocus(outcome: outcome, rating: rating, note: note, markTaskDone: outcome == .done,
-                                        expectedSession: presentation.session, continuation: continuation, breakDecision: breakDecision)
+                                        expectedSession: presentation.session, then: ending, breakMinutes: breakMinutes)
         }) { model.hideReflection() }
     }
 }

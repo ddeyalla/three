@@ -61,7 +61,7 @@ private struct DayReview: View {
                 Button("Previous Closed Day", systemImage: "chevron.left") { step(to: neighbours?.previous) }
                     .labelStyle(.iconOnly)
                     .disabled(neighbours?.previous == nil)
-                Text(historyDayTitle(day, full: true))
+                Text(Format.historyDay(day, full: true))
                     .font(Typo.focus)
                     .monospacedDigit()
                 Button("Next Closed Day", systemImage: "chevron.right") { step(to: neighbours?.next) }
@@ -176,9 +176,8 @@ struct DayCloseView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(Space.xl)
         }
-        .task { reload() }
-        .onChange(of: day) { reload() }
-        .onChange(of: model.snapshot.takenAt) { reload() }
+        // Read again when the day shown or the data changes, not on every reload.
+        .task(id: ReviewKey(day: day, revision: model.revision)) { reload() }
     }
 
     private func summary(_ summary: DayCloseSummary) -> some View {
@@ -225,7 +224,7 @@ struct DayCloseView: View {
                     .help("Leave this work on its original day without adding it to another plan.")
                     .accessibilityLabel("Dismiss unfinished work \(row.task.title)")
                 Button("Accept today") {
-                    decide { _ = try model.store.carryTask(row.id, to: .today) }
+                    decide { _ = try model.store.carry(row.id, to: .day(.today)) }
                 }
                 .disabled(day >= .today)
                 .help(day >= .today ? "You can accept this work on a later day." : "Copy this work into today's plan.")
@@ -254,9 +253,14 @@ struct DayCloseView: View {
         }
     }
 
+    private struct ReviewKey: Equatable {
+        let day: DayKey
+        let revision: Int64
+    }
+
+    /// A decision that writes moves the revision, which reads the review again.
     private func decide(_ action: () throws -> Void) {
-        actionError = model.perform(action) ? nil : model.error
-        reload()
+        actionError = model.performReportingError(action)
     }
 
     private func reload() {
