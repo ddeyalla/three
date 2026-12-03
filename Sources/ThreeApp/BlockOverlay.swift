@@ -317,12 +317,7 @@ struct BlockOverlayView: View {
                     .font(Typo.meta)
                     .foregroundStyle(.secondary)
             }
-            if let error {
-                HStack(alignment: .firstTextBaseline, spacing: Space.sm) {
-                    Image(systemName: "exclamationmark.circle.fill").foregroundStyle(Theme.overrun)
-                    Text(error).fixedSize(horizontal: false, vertical: true)
-                }
-            }
+            if let error { ProblemRow(error) }
             HStack(spacing: Space.sm) {
                 TimelineView(.periodic(from: .now, by: 1)) { _ in
                     unblockButton

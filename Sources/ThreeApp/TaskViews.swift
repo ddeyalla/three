@@ -428,8 +428,7 @@ struct StepList: View {
     private func add() {
         let title = draft
         guard !title.trimmingCharacters(in: .whitespaces).isEmpty else { adding = false; return }
-        model.perform { try model.store.addStep(to: row.id, title: title) }
-        if model.error == nil { draft = ""; focused = true }
+        if model.perform({ try model.store.addStep(to: row.id, title: title) }) { draft = ""; focused = true }
     }
 }
 
@@ -469,8 +468,7 @@ struct TagAdder: View {
     private func add() {
         let names = draft.split(whereSeparator: { $0 == "," || $0 == " " }).map(String.init)
         guard !names.isEmpty else { adding = false; return }
-        model.perform { try model.store.addTags(names, to: row.id) }
-        if model.error == nil { draft = ""; adding = false }
+        if model.perform({ try model.store.addTags(names, to: row.id) }) { draft = ""; adding = false }
     }
 }
 
@@ -717,26 +715,5 @@ struct NotesField: View {
                     model.perform { try model.store.updateTask(id, notes: value) }
                 }
             }
-    }
-}
-
-/// The last thing that went wrong, with a way to wave it off. Shown wherever an action can fail.
-struct ErrorNote: View {
-    @Environment(AppModel.self) private var model
-
-    var body: some View {
-        if let error = model.error {
-            HStack(alignment: .firstTextBaseline, spacing: Space.sm) {
-                Image(systemName: "exclamationmark.circle.fill").foregroundStyle(Theme.overrun)
-                Text(error).fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: Space.xs)
-                Button { model.error = nil } label: { Image(systemName: "xmark") }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
-                    .help("Dismiss")
-                    .accessibilityLabel("Dismiss error")
-            }
-            .font(Typo.body)
-        }
     }
 }

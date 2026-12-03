@@ -223,14 +223,11 @@ struct TagsList: View {
     }
 
     private func load() async {
-        do {
-            // Cancelled with this task when the key changes, which interrupts the read.
-            let read = try await model.store.loadTagSummaries()
-            guard !Task.isCancelled else { return }
-            summaries = read
-        } catch {
-            guard !Task.isCancelled else { return }
-            model.error = error.localizedDescription
+        let store = model.store
+        switch await ReportLoad.read({ try await store.loadTagSummaries() }) {
+        case .loaded(let read)?: summaries = read
+        case .failed(let message)?: model.error = message
+        case .loading?, nil: break
         }
     }
 }

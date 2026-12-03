@@ -137,8 +137,7 @@ private struct CategorySettings: View {
         let palette = ["#F2766B", "#6E9BF2", "#E5A84B", "#4FBF8B", "#A58AF0", "#5CC6D0", "#E57BB5", "#B8A27A"]
         let color = palette[model.snapshot.categories.count % palette.count]
         let name = newName
-        model.perform { try model.store.addCategory(name: name, colorHex: color) }
-        if model.error == nil { newName = "" }
+        if model.perform({ try model.store.addCategory(name: name, colorHex: color) }) { newName = "" }
     }
 }
 

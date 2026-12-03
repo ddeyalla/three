@@ -260,7 +260,7 @@ struct DayCloseView: View {
 
     /// A decision that writes moves the revision, which reads the review again.
     private func decide(_ action: () throws -> Void) {
-        actionError = model.perform(action) ? nil : model.error
+        actionError = model.performReportingError(action)
     }
 
     private func reload() {

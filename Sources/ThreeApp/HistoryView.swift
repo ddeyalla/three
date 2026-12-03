@@ -37,13 +37,8 @@ struct HistoryView: View {
     @State private var month = Date()
     @State private var selectedDay: DayKey?
     @State private var refresh = 0
-    @State private var state = LoadState.loading
+    @State private var state = ReportLoad<HistoryReport>.loading
 
-    private enum LoadState {
-        case loading
-        case loaded(HistoryReport)
-        case failed(String)
-    }
 
     /// Changes only when data changes, the month or day turns, or Try Again is pressed; not on every reload.
     private struct ReadKey: Equatable {
@@ -227,14 +222,8 @@ struct HistoryView: View {
         if selectedDay.map({ String($0.rawValue.prefix(7)) != monthKey }) == true { selectedDay = nil }
         // Refresh in place; only a new month (or a failure) shows the spinner.
         if case .loaded(let shown) = state, shown.from == from {} else { state = .loading }
-        do {
-            // Cancelled with this task when the key changes, which interrupts the read.
-            let report = try await store.loadHistoryReport(from: from, through: through, calendar: calendar)
-            guard !Task.isCancelled else { return }
-            state = .loaded(report)
-        } catch {
-            guard !Task.isCancelled else { return }
-            state = .failed(error.localizedDescription)
+        if let read = await ReportLoad.read({ try await store.loadHistoryReport(from: from, through: through, calendar: calendar) }) {
+            state = read
         }
     }
 }

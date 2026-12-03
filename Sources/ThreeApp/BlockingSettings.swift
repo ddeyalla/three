@@ -139,9 +139,7 @@ struct BlockingSettings: View {
                 }
             }
             if let note = listNote {
-                HStack(alignment: .firstTextBaseline, spacing: Space.sm) {
-                    if note.isProblem { Image(systemName: "exclamationmark.circle.fill").foregroundStyle(Theme.overrun) }
-                    Text(note.message).fixedSize(horizontal: false, vertical: true)
+                ProblemRow(note.message, isProblem: note.isProblem) {
                     Spacer(minLength: Space.xs)
                     if let suggestion = note.suggestion {
                         Button("Block \(suggestion.rawValue)") { add(.domain(suggestion)) }
@@ -308,7 +306,7 @@ struct BlockingSettings: View {
                             .help(lockHelp ?? "Stop Chrome from asking Three what to block")
                     }
                 }
-                if let chromeNote { problem(chromeNote) }
+                if let chromeNote { ProblemRow(chromeNote) }
                 LabeledContent("Not covered") {
                     Text("Safari, Firefox and other browsers, Chrome profiles without the extension, Guest and Incognito windows, videos embedded in other sites, and apps that show web pages.")
                         .foregroundStyle(.secondary)
@@ -351,19 +349,12 @@ struct BlockingSettings: View {
                 }
             }
             Button("Add Focus Hours…") { editing = HoursEditor(group: nil) }
-            if let hoursNote { problem(hoursNote) }
+            if let hoursNote { ProblemRow(hoursNote) }
         } header: {
             Text("Focus hours")
         } footer: {
             Text("Blocking also stays on at these times, between sessions and during breaks. Times follow your Mac's time zone.")
                 .foregroundStyle(.secondary)
-        }
-    }
-
-    private func problem(_ message: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: Space.sm) {
-            Image(systemName: "exclamationmark.circle.fill").foregroundStyle(Theme.overrun)
-            Text(message).fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -517,12 +508,9 @@ private struct FocusHoursSheet: View {
                 }
             }
             if let message = error ?? problem {
-                HStack(alignment: .firstTextBaseline, spacing: Space.sm) {
-                    if error != nil { Image(systemName: "exclamationmark.circle.fill").foregroundStyle(Theme.overrun) }
-                    Text(message)
-                        .foregroundStyle(error == nil ? .secondary : .primary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                // A hint before anything failed reads secondary; the icon shows only with an error.
+                ProblemRow(message, isProblem: error != nil)
+                    .foregroundStyle(error == nil ? .secondary : .primary)
             }
             HStack(spacing: Space.sm) {
                 if let group = editor.group {
@@ -603,12 +591,7 @@ private struct ChromeSetupSheet: View {
                     Button(setup.manifestStatus() == .missing ? "Add Connection" : "Update Connection") { install(setup) }
                         .buttonStyle(.borderedProminent)
                 }
-                if let error {
-                    HStack(alignment: .firstTextBaseline, spacing: Space.sm) {
-                        Image(systemName: "exclamationmark.circle.fill").foregroundStyle(Theme.overrun)
-                        Text(error).fixedSize(horizontal: false, vertical: true)
-                    }
-                }
+                if let error { ProblemRow(error) }
             }
             step(2, "Load the extension in Chrome") {
                 Text("In Chrome, open chrome://extensions, turn on Developer mode, click Load unpacked and choose the extension folder. Repeat in every profile you use for work.")

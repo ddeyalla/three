@@ -361,19 +361,25 @@ final class AppModel {
 
     // MARK: Actions
 
+    /// Runs a write, shows its error (or clears the last one), and reloads. Returns whether it succeeded.
     @discardableResult
     func perform(_ action: () throws -> Void) -> Bool {
-        let succeeded: Bool
+        performReportingError(action) == nil
+    }
+
+    /// `perform`, returning the error message for a caller that also shows it in place.
+    @discardableResult
+    func performReportingError(_ action: () throws -> Void) -> String? {
+        let message: String?
         do {
             try action()
-            error = nil
-            succeeded = true
+            message = nil
         } catch {
-            self.error = error.localizedDescription
-            succeeded = false
+            message = error.localizedDescription
         }
+        error = message
         reload()
-        return succeeded
+        return message
     }
 
     func start(_ task: TaskRow? = nil) {
