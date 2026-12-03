@@ -76,7 +76,8 @@ function connect() {
   p.onDisconnect.addListener(() => {
     void chrome.runtime.lastError;
     if (port === p) port = null;
-    chrome.storage.session.set({ connected: false });
+    // Queued behind any state still being saved, so a late `connected: true` can't overwrite it.
+    serial(() => chrome.storage.session.set({ connected: false }));
     // The current rules stay until their lease; reconnecting before then keeps blocking seamless.
     chrome.alarms.create('reconnect-soon', { delayInMinutes: 0.5 });
   });

@@ -184,7 +184,7 @@ extension Store {
                       calendar: Calendar = .current) throws -> StatsReport {
         let today = DayKey(now, calendar: calendar)
         let through = through ?? today
-        let from = from ?? statsAdding(-27, to: through)
+        let from = from ?? through.adding(days: -27)
         let range = try HistoryRange(from: from, through: through, calendar: calendar)
         guard through <= today else { throw ThreeError.invalid("Statistics cannot include future dates.") }
         return try db.read { db in
@@ -407,22 +407,7 @@ private func statsStreak(_ days: [StatsDay], today: DayKey) -> StatsStreak {
                        isLowerBound: count == scan.count, currentIncompleteDayPreservesPrevious: preserve)
 }
 
-private var statsCivilCalendar: Calendar {
-    var calendar = Calendar(identifier: .gregorian)
-    calendar.timeZone = TimeZone(secondsFromGMT: 0)!
-    return calendar
-}
-
-private func statsCivilDate(_ day: DayKey) -> Date {
-    let components = day.rawValue.split(separator: "-").map { Int($0)! }
-    return statsCivilCalendar.date(from: DateComponents(year: components[0], month: components[1], day: components[2]))!
-}
-
-private func statsAdding(_ count: Int, to day: DayKey) -> DayKey {
-    DayKey(statsCivilCalendar.date(byAdding: .day, value: count, to: statsCivilDate(day))!, calendar: statsCivilCalendar)
-}
-
 private func statsWeekStart(_ day: DayKey) -> DayKey {
-    let weekday = statsCivilCalendar.component(.weekday, from: statsCivilDate(day))
-    return statsAdding(-((weekday + 5) % 7), to: day)
+    let weekday = DayKey.civilCalendar.component(.weekday, from: day.civilDate)
+    return day.adding(days: -((weekday + 5) % 7))
 }

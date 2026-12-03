@@ -133,9 +133,6 @@ struct BlockingState {
         }
         return "Chrome hasn't let the extension act on all sites, so websites aren't blocked"
     }
-
-    /// For the menu-bar glyph and Now: "Blocking until 3:45 PM".
-    var accessibilityLabel: String { headline }
 }
 
 /// One rule in an Unblock for 5 Minutes menu, and whether it can be opened now.

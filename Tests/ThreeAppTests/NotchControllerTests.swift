@@ -49,7 +49,7 @@ struct NotchControllerTests {
         try withStore { store in
             let task = try store.addTask(NewTask(title: "Block", category: "Coding", blockMinutes: 60), source: .app)
             let session = try store.startFocus(taskId: task.id)
-            var state = NotchPresentation()
+            let state = NotchPresentation()
             #expect(!state.shouldShow(enabled: false, session: session, reflecting: false, supported: true))
             #expect(!state.shouldShow(enabled: true, session: session, reflecting: false, supported: false))
             #expect(!state.shouldShow(enabled: true, session: session, reflecting: true, supported: true))

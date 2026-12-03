@@ -102,22 +102,14 @@ struct HistoryRange {
     init(from: DayKey, through: DayKey, calendar: Calendar = .current) throws {
         var local = Calendar(identifier: .gregorian)
         local.timeZone = calendar.timeZone
-        var civil = Calendar(identifier: .gregorian)
-        civil.timeZone = TimeZone(secondsFromGMT: 0)!
-        let formatter = DateFormatter()
-        formatter.calendar = civil
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = civil.timeZone
-        formatter.dateFormat = "yyyy-MM-dd"
-        formatter.isLenient = false
+        let civil = DayKey.civilCalendar
         func localStart(_ date: Date) -> Date? {
             var components = civil.dateComponents([.year, .month, .day], from: date)
             components.hour = 12
             return local.date(from: components).map { local.startOfDay(for: $0) }
         }
+        let first = from.civilDate, last = through.civilDate
         guard from <= through,
-              let first = formatter.date(from: from.rawValue),
-              let last = formatter.date(from: through.rawValue),
               let distance = civil.dateComponents([.day], from: first, to: last).day,
               (0..<366).contains(distance),
               let next = civil.date(byAdding: .day, value: 1, to: last),
@@ -181,7 +173,7 @@ extension Store {
             let detail = (planned + references).map { task in
                 let mine = byTask[task.id] ?? []
                 let eligible = plan != nil && task.dayPlanId == plan?.id && plan?.deletedAt == nil && task.deletedAt == nil
-                    && task.status != .dropped && task.status != .carried
+                    && task.status.countsTowardPlan
                 return HistoryTask(task: task, category: categoryById[task.categoryId],
                                    plannedDay: task.dayPlanId.flatMap { planById[$0]?.day },
                                    steps: steps[task.id] ?? [], tags: tags[task.id] ?? [],

@@ -185,3 +185,17 @@ test('an end on another day carries its weekday', async (t) => {
   assert.equal(mod.formatUntil(tomorrow, morning),
     `${new Date(tomorrow).toLocaleDateString([], { weekday: 'short' })} ${new Date(tomorrow).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`);
 });
+
+test('a copy framed by another site stays inert, so it cannot be clickjacked into closing the tab', async (t) => {
+  t.mock.method(Date, 'now', () => NOW);
+  globalThis.window = { top: {}, self: {} };
+  try {
+    const { els, doc, fake } = await page({ stored: { state: state(), connected: true }, swept: true });
+    assert.equal(els.back.listeners.click, undefined);
+    assert.equal(doc.listeners.keydown, undefined);
+    assert.equal(fake.tick, null);
+    assert.deepEqual(fake.sent, [], 'a framed copy reports no hit');
+  } finally {
+    delete globalThis.window;
+  }
+});

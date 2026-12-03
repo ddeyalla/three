@@ -40,17 +40,47 @@ struct ScheduledPlanningAppTests {
         #expect(planning.lastRun == nil)
     }
 
+    /// Scheduling on but not yet due: the poll still reaches the database, so a Test can arrive while it is in flight.
+    private func scheduledLaterToday(_ store: Store, command: String? = nil) throws {
+        var settings = PlanningSettings()
+        settings.enabled = true
+        settings.localTime = "23:59"
+        if let command { settings.command = command }
+        try store.setPlanningSettings(settings)
+    }
+
+    private var morning: Date { Calendar.current.startOfDay(for: Date()).addingTimeInterval(9 * 3600) }
+
+    @Test func idleTicksOnlyReachTheDatabaseWhenScheduledWorkCouldBeWaiting() async throws {
+        let store = try store()
+        let planning = try PlanningController(store: store, helper: try helper(), deliverNotice: { _ in })
+        // Two minutes of the app's 1 Hz tick. Each launched check opens a claim and a notice write transaction.
+        func launchedChecks(from start: Date) async -> Int {
+            var launched = 0
+            for second in 0..<120 {
+                planning.poll(now: start.addingTimeInterval(TimeInterval(second)))
+                if let task = planning.task { launched += 1; await task.value }
+            }
+            return launched
+        }
+        let disabled = await launchedChecks(from: morning)
+        #expect(disabled == 0)
+        try scheduledLaterToday(store)
+        planning.refresh()
+        let enabled = await launchedChecks(from: morning.addingTimeInterval(3600))
+        #expect(enabled > 0 && enabled <= 5)
+        #expect(planning.lastRun == nil)
+    }
+
     @Test func testDuringAnIdlePollRunsOnceAfterAdmissionFinishes() async throws {
         let store = try store()
-        var settings = PlanningSettings()
-        settings.command = "printf queued-test; exit 7"
-        try store.setPlanningSettings(settings)
+        try scheduledLaterToday(store, command: "printf queued-test; exit 7")
         let planning = try PlanningController(store: store, helper: try helper(), deliverNotice: { _ in })
-        planning.check(now: Date())
-        let poll = planning.task
+        planning.check(now: morning)
+        let poll = try #require(planning.task)
         planning.check(now: Date(), test: true)
         #expect(planning.checking)
-        await poll?.value
+        await poll.value
         await planning.task?.value
         #expect(!planning.checking)
         #expect(planning.error == nil)
@@ -60,8 +90,11 @@ struct ScheduledPlanningAppTests {
     }
 
     @Test func cancelAlsoCancelsATestQueuedDuringAnIdlePoll() async throws {
-        let planning = try PlanningController(store: store(), helper: try helper(), deliverNotice: { _ in })
-        planning.check(now: Date())
+        let store = try store()
+        try scheduledLaterToday(store)
+        let planning = try PlanningController(store: store, helper: try helper(), deliverNotice: { _ in })
+        planning.check(now: morning)
+        #expect(planning.task != nil)
         planning.check(now: Date(), test: true)
         planning.cancel()
         await planning.task?.value

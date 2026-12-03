@@ -208,7 +208,7 @@ extension Store {
 
 extension Tag {
     /// "@Onboarding " → "Onboarding". Spaces become hyphens so the name can be typed back as one token.
-    static func clean(_ name: String) -> String {
+    public static func clean(_ name: String) -> String {
         var s = name.trimmingCharacters(in: .whitespacesAndNewlines)
         while s.hasPrefix("@") { s.removeFirst() }
         return s.split(separator: " ").joined(separator: "-")

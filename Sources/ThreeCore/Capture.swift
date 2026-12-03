@@ -54,11 +54,15 @@ extension Store {
             }
             let plan = try day.map { try planRow($0, source: .app, db) }
             if let plan { try requireEditable(plan) }
-            guard plan?.id != t.dayPlanId else { return }
+            // Scheduling a task where it already is changes nothing, except that it reopens a dropped task.
+            let staying = plan?.id == t.dayPlanId
+            guard !staying || t.status == .dropped else { return }
             let destination = try liveTasks(plan?.id, db)
             if plan != nil { try checkCap(destination) }
-            t.dayPlanId = plan?.id
-            t.position = (destination.map(\.position).max() ?? -1) + 1
+            if !staying {
+                t.dayPlanId = plan?.id
+                t.position = (destination.map(\.position).max() ?? -1) + 1
+            }
             if t.status == .carried { throw ThreeError.invalid("That task already moved to another day.") }
             if t.status == .dropped { t.status = .todo }
             t.updatedAt = Date()
@@ -221,22 +225,31 @@ public struct QuickAdd: Equatable, Sendable {
         return categories.first { $0.lowercased().replacingOccurrences(of: " ", with: "").hasPrefix(key) }
     }
 
-    /// "45", "45m", "45min", "1h", "1h30m", "1.5h".
+    /// "45", "45m", "45min", "1h", "1h30m", "1.5h". Every part is unsigned: "1h-30m" is not a duration.
     public static func parseMinutes(_ s: String) -> Int? {
         let s = s.lowercased()
-        if let n = Int(s) { return n }
-        if s.hasSuffix("min"), let n = Int(s.dropLast(3)) { return n }
-        if s.hasSuffix("m"), !s.contains("h"), let n = Int(s.dropLast()) { return n }
+        if let n = digits(s) { return n }
+        if s.hasSuffix("min"), let n = digits(s.dropLast(3)) { return n }
+        if s.hasSuffix("m"), !s.contains("h"), let n = digits(s.dropLast()) { return n }
         if let h = s.firstIndex(of: "h") {
-            guard let hours = Double(s[..<h]),
+            let hourText = s[..<h]
+            guard hourText.contains(where: \.isASCIIDigit), hourText.filter({ $0 == "." }).count <= 1,
+                  hourText.allSatisfy({ $0.isASCIIDigit || $0 == "." }),
+                  let hours = Double(hourText),
                   let hourMinutes = Int(exactly: (hours * 60).rounded(.towardZero)) else { return nil }
             let suffix = s[s.index(after: h)...]
             let rest = suffix.hasSuffix("m") ? suffix.dropLast() : suffix
-            guard let minutes = rest.isEmpty ? 0 : Int(rest) else { return nil }
+            guard let minutes = rest.isEmpty ? 0 : digits(rest) else { return nil }
             let (total, overflow) = hourMinutes.addingReportingOverflow(minutes)
             return overflow ? nil : total
         }
         return nil
+    }
+
+    /// A whole number written only with ASCII digits, so no sign, space or exponent slips through.
+    private static func digits(_ text: some StringProtocol) -> Int? {
+        guard !text.isEmpty, text.allSatisfy(\.isASCIIDigit) else { return nil }
+        return Int(text)
     }
 
     private static func day(_ word: String, today: DayKey) -> When? {
@@ -255,4 +268,8 @@ public struct QuickAdd: Equatable, Sendable {
         let ahead = (target - weekday + 7) % 7
         return .day(today.adding(days: ahead == 0 ? 7 : ahead))
     }
+}
+
+private extension Character {
+    var isASCIIDigit: Bool { ("0"..."9").contains(self) }
 }

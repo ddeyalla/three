@@ -31,7 +31,12 @@ private func reviewStore() throws -> Store {
 func closedTasksCannotStartOrBeCarried(status: TaskStatus) throws {
     let store = try reviewStore()
     let task = try store.addTask(NewTask(title: "Draft", category: "Writing", blockMinutes: 30), source: .app)
-    try store.setTaskStatus(task.id, status)
+    if status == .carried {
+        // Only carrying sets carried now; this stands in for a row an older version left behind.
+        try store.db.write { try $0.execute(sql: "UPDATE task SET status = 'carried' WHERE id = ?", arguments: [task.id]) }
+    } else {
+        try store.setTaskStatus(task.id, status)
+    }
     #expect(throws: ThreeError.self) { try store.startFocus(taskId: task.id) }
     #expect(try store.snapshot().running == nil)
     #expect(throws: ThreeError.self) { try store.pushToTomorrow(task.id) }

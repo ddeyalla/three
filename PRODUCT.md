@@ -249,10 +249,10 @@ This is the core of the product. The CLI and the MCP server are the same binary,
 | Tool | Purpose |
 |---|---|
 | `get_today` / `get_day(date)` | The plan, tasks, sessions, and free time left after meetings |
-| `plan_day(date, tasks[], commit=false)` | Create or replace a draft plan. Each task has `{title, category, block_minutes, scheduled_start?, linear?, notes?}`. Enforces the 5-task limit and warns above 3. |
+| `plan_day(date, tasks[], commit=false)` | Create or replace a draft plan. Replaces only untouched tasks (to do, never focused, not carried in); done, worked, dropped and carried-in tasks stay. Each task has `{title, category, block_minutes, scheduled_start?, linear?, notes?}`. Enforces the 5-task limit and warns above 3. |
 | `add_task(date, …)` / `update_task(id, …)` / `remove_task(id)` | Edit a plan |
 | `commit_day(date)` | Commit a draft. Writes the plan blocks to the calendar. |
-| `set_task_status(id, status, note?)` | Mark done, dropped or carried |
+| `set_task_status(id, status, note?)` | Mark todo, done, partial or dropped. Carrying goes through `carry_task`. |
 | `start_focus(task_id?, minutes?)` / `pause` / `resume` / `stop` | Control the timer. Without a `task_id`, starts the next task. |
 | `get_status` | What's running right now, and the time left |
 | `get_carryover(date)` | Unfinished tasks from earlier days |

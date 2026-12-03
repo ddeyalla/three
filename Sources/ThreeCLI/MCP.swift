@@ -52,9 +52,10 @@ struct MCPCommand: AsyncParsableCommand {
 }
 
 private func planDayGuideURL() -> URL? {
-    let executableDirectory = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().deletingLastPathComponent()
+    // The real executable, not argv[0]: run through PATH, argv[0] is just "three" and resolves against the cwd.
+    let executableDirectory = Bundle.main.executableURL?.resolvingSymlinksInPath().deletingLastPathComponent()
     let directories = [Bundle.main.resourceURL, Bundle.main.bundleURL, executableDirectory,
-                       executableDirectory.deletingLastPathComponent().appendingPathComponent("Resources")].compactMap { $0 }
+                       executableDirectory?.deletingLastPathComponent().appendingPathComponent("Resources")].compactMap { $0 }
     for directory in directories {
         if let bundle = Bundle(url: directory.appendingPathComponent("Three_ThreeCLI.bundle")),
            let url = bundle.url(forResource: "PlanDay", withExtension: "md") { return url }
@@ -100,7 +101,7 @@ private enum MCPTool: String, CaseIterable {
         case .getDay:
             (text, fields, required, readOnly) = ("Read a local day's plan and sessions.", ["date": dateField], ["date"], true)
         case .planDay:
-            (text, fields, required, readOnly) = ("Replace untouched tasks in a draft. Defaults to commit=false for human review. Committed days require explicit commit=true replanning. Closed days are immutable. Worked tasks remain and count toward five. Warns above three.", ["date": dateField, "tasks": .object(["type": "array", "items": taskSchema, "maxItems": 5]), "commit": .object(["type": "boolean", "default": false])], ["date", "tasks"], false)
+            (text, fields, required, readOnly) = ("Replace untouched tasks in a draft. Defaults to commit=false for human review. Committed days require explicit commit=true replanning. Closed days are immutable. Untouched means todo, never focused and not carried in. Worked, done, partial and dropped tasks and accepted carry-over copies remain; all but dropped count toward five. Do not re-add carried work. Warns above three.", ["date": dateField, "tasks": .object(["type": "array", "items": taskSchema, "maxItems": 5]), "commit": .object(["type": "boolean", "default": false])], ["date", "tasks"], false)
         case .commitDay:
             (text, fields, required, readOnly) = ("Commit a draft only on the person's request. No calendar events are written before v0.5.", ["date": dateField], ["date"], false)
         case .addTask:
@@ -112,7 +113,7 @@ private enum MCPTool: String, CaseIterable {
         case .moveTask:
             (text, fields, required, readOnly) = ("Move a task within its plan using a zero-based index. Indices beyond the list append.", ["id": idField, "index": .object(["type": "integer", "minimum": 0])], ["id", "index"], false)
         case .setTaskStatus:
-            (text, fields, required, readOnly) = ("Set todo, done, partial, dropped or carried, with optional task notes. Active requires start_focus. Carried is terminal; carry_task also copies to tomorrow. Closed days and deleted tasks cannot reopen.", ["id": idField, "status": .object(["type": "string", "enum": ["todo", "done", "partial", "dropped", "carried"]]), "note": stringField], ["id", "status"], false)
+            (text, fields, required, readOnly) = ("Set todo, done, partial or dropped, with optional task notes. Active requires start_focus. To move work to a later day use carry_task, which marks the original carried and creates its copy. Closed days and deleted tasks cannot reopen.", ["id": idField, "status": .object(["type": "string", "enum": ["todo", "done", "partial", "dropped"]]), "note": stringField], ["id", "status"], false)
         case .carryTask:
             (text, fields, required, readOnly) = ("Accept open work onto a later date, defaulting to its plan's next day. Copies metadata, steps and tags with lineage and preserves source sessions. Closed sources are allowed. Repeats return the same copy. Refuses pending reflections, running tasks and full or closed destinations.", ["id": idField, "date": dateField], ["id"], false)
         case .dismissCarry:
@@ -275,9 +276,13 @@ private struct ThreeMCP: Sendable {
             ensureAppRunning()
             return try result(session)
         case .pause: try store.pause()
-        case .resume: try store.resume()
+        case .resume:
+            try store.resume()
+            ensureAppRunning()
         case .stop: try store.stop()
-        case .extend: try store.extend(minutes: a.requiredInt("minutes"))
+        case .extend:
+            try store.extend(minutes: a.requiredInt("minutes"))
+            ensureAppRunning()
         case .startBreak:
             let session = try store.startBreak(minutes: a.int("minutes"))
             ensureAppRunning()

@@ -13,7 +13,8 @@ final class ReflectionPanelController {
     func show(_ presentation: ReflectionPresentation, takeFocus: Bool) {
         let panel = self.panel ?? makePanel()
         self.panel = panel
-        let host = NSHostingView(rootView: ReflectionView(presentation: presentation, dismiss: { [weak self] in self?.model.closeReflection() })
+        let host = NSHostingView(rootView: ReflectionView(presentation: presentation, breakMinutes: model.suggestedBreakMinutes(),
+                                                          dismiss: { [weak self] in self?.model.closeReflection() })
             .environment(model))
         // Clip to the glass shape so no square corners or shadow show around it.
         host.wantsLayer = true
@@ -80,11 +81,14 @@ struct ReflectionView: View {
     @State private var rating: FocusRating = .okay
     @State private var note = ""
     @State private var nextId: String?
+    /// Read when the panel opens and once a minute after, not on every second's redraw.
+    @State private var breakMinutes: Int
     @FocusState private var noteFocused: Bool
 
-    init(presentation: ReflectionPresentation, dismiss: @escaping () -> Void) {
+    init(presentation: ReflectionPresentation, breakMinutes: Int, dismiss: @escaping () -> Void) {
         self.presentation = presentation
         self.dismiss = dismiss
+        _breakMinutes = State(initialValue: breakMinutes)
         _outcome = State(initialValue: presentation.session.outcome ?? .progress)
         _rating = State(initialValue: presentation.session.focusRating ?? .okay)
         _note = State(initialValue: presentation.session.note ?? "")
@@ -96,8 +100,6 @@ struct ReflectionView: View {
     }
 
     private var next: TaskRow? { candidates.first { $0.id == nextId } ?? candidates.first }
-
-    private var breakMinutes: Int { (try? model.store.suggestedBreakMinutes()) ?? model.snapshot.preferences.shortBreakMinutes }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.xl) {
@@ -127,6 +129,8 @@ struct ReflectionView: View {
         .onChange(of: rating) { model.reflectionActivity(note: note) }
         .onChange(of: nextId) { model.reflectionActivity(note: note) }
         .onChange(of: note) { model.reflectionActivity(note: note) }
+        // The block keeps counting while the panel is open, so the suggestion can reach the long break.
+        .onChange(of: Int(model.now.timeIntervalSinceReferenceDate / 60)) { breakMinutes = model.suggestedBreakMinutes() }
     }
 
     private var header: some View {

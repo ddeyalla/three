@@ -146,16 +146,12 @@ struct NotchCommands {
     let openMain: () -> Void
 
     func perform(_ action: NotchAction, sessionID: String) {
-        if case .openMain = action {
-            openMain()
-            return
-        }
-        guard let session = currentSession(), session.id == sessionID,
-              session.isRunning, session.kind == .focus else { return }
         switch action {
-        case .pauseResume: togglePause(session)
-        case .finish: finishEarly()
-        case .openMain: break
+        case .openMain: openMain()
+        case .pauseResume, .finish:
+            guard let session = currentSession(), session.id == sessionID,
+                  session.isRunning, session.kind == .focus else { return }
+            if action == .pauseResume { togglePause(session) } else { finishEarly() }
         }
     }
 }

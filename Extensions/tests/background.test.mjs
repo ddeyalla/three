@@ -174,3 +174,12 @@ test('only the block page can report a hit, and only for a rule in force', async
   await settle();
   assert.deepEqual(port.posted.slice(1), [{ type: 'hit', ruleId: REDDIT }]);
 });
+
+test('a port dropped right after a state still ends disconnected', async () => {
+  const fake = await boot();
+  const [port] = fake.ports;
+  port.fromHost(state());
+  port.drop();
+  await settle();
+  assert.equal(fake.session.connected, false);
+});

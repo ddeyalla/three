@@ -88,8 +88,13 @@ async function backToWork() {
   else await chrome.tabs.update(tab.id, { url: 'chrome://newtab/' });
 }
 
-$('back').addEventListener('click', backToWork);
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape') backToWork(); });
-chrome.storage.onChanged.addListener((_, area) => { if (area === 'session') load(); });
-setInterval(render, 1000);
-load();
+// Redirects need this page to be web-accessible, so any site can load it in a frame. A framed copy stays inert,
+// so it can't be clickjacked into closing or navigating the tab.
+const framed = typeof window !== 'undefined' && window.top !== window.self;
+if (!framed) {
+  $('back').addEventListener('click', backToWork);
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') backToWork(); });
+  chrome.storage.onChanged.addListener((_, area) => { if (area === 'session') load(); });
+  setInterval(render, 1000);
+  load();
+}

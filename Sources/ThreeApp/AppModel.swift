@@ -59,6 +59,9 @@ final class AppModel {
     @ObservationIgnored private var reflectedBlock: String?
     @ObservationIgnored private var scheduledNotification: (id: String, end: Date)?
     @ObservationIgnored private var notificationRevision = 0
+    /// The session whose pending request was last removed because it must not be scheduled, so a long pause
+    /// doesn't remove it again every second.
+    @ObservationIgnored private var withdrawnSessionID: String?
     @ObservationIgnored private var reflectionNote = ""
     @ObservationIgnored lazy var reflection = ReflectionPanelController(model: self)
     @ObservationIgnored lazy var appBlocker = AppBlocker(model: self)
@@ -228,7 +231,7 @@ final class AppModel {
     func tick() {
         now = clock().date
         if refreshRecovery() { reload(checkClose: false) }
-        if runsSystemEffects { planning.check(now: now) }
+        if runsSystemEffects { planning.poll(now: now) }
         if snapshot.day != DayKey(now) { reload() }
         if now >= nextCloseCheck || now < nextCloseCheck.addingTimeInterval(-60) {
             if checkDayClose(at: now) { reload(checkClose: false) }
@@ -346,13 +349,20 @@ final class AppModel {
     /// Keeps the one pending notification in step with the running session, whoever changed it.
     private func reconcile() {
         guard let running, !running.isPaused, !recovery.suspendsReconciliation(for: running), running.remaining(at: now) > 0 else {
-            if scheduledNotification != nil {
-                notifications.removePending([scheduledNotification!.id])
+            var stale: [String] = []
+            if let scheduled = scheduledNotification {
+                stale.append(scheduled.id)
                 scheduledNotification = nil
                 notificationRevision += 1
             }
+            // A request from before launch, such as one left by a pause made while Three was closed, would still
+            // fire. Remove the session's own request once, not on every tick.
+            if let running, withdrawnSessionID != running.id, !stale.contains(running.id) { stale.append(running.id) }
+            if !stale.isEmpty { notifications.removePending(stale) }
+            withdrawnSessionID = running?.id
             return
         }
+        withdrawnSessionID = nil
         if let s = scheduledNotification, s.id == running.id, s.end == running.plannedEnd { return }
         let content = UNMutableNotificationContent()
         content.userInfo = TimerNotificationIdentity(session: running).userInfo
@@ -419,7 +429,9 @@ final class AppModel {
             }
         }
         guard !recovery.suspendsReconciliation(for: identity.sessionID) else { return false }
-        return running.map(identity.matches) == true || deferredReflections.contains { identity.matches($0.session) }
+        // Only a block that has ended, not a paused one. The trigger fires at or after the planned end.
+        return running.map { identity.matches($0) && !$0.isPaused && $0.remaining(at: now) <= 0 } == true
+            || deferredReflections.contains { identity.matches($0.session) }
     }
 
     // MARK: Actions
@@ -473,6 +485,11 @@ final class AppModel {
         showReflection(.live(ReflectionPrompt(session: running, openedAt: clock().date), task: runningTask), takeFocus: true)
     }
 
+    /// The break the reflection's Start break button would take now. It reads the database, so callers cache it.
+    func suggestedBreakMinutes() -> Int {
+        (try? store.suggestedBreakMinutes(now: clock().date)) ?? snapshot.preferences.shortBreakMinutes
+    }
+
     private func blockKey(_ s: Session) -> String { "\(s.id)/\(s.plannedSeconds)/\(s.plannedEnd.timeIntervalSince1970)" }
 
     func reviewReflection(_ saved: DeferredReflection) {
@@ -496,6 +513,8 @@ final class AppModel {
         if case .saved(let saved) = reflectionPresentation?.content {
             dismissReflection(saved)
         } else {
+            // Closing a prompt opened before the planned end keeps the timer as it is, so the end still prompts.
+            if let running, running.remaining(at: clock().date) > 0 { reflectedBlock = nil }
             hideReflection()
         }
     }
@@ -590,14 +609,6 @@ final class AppModel {
 
     func toggleExpanded(_ row: TaskRow) {
         expandedTaskId = expandedTaskId == row.id ? nil : row.id
-    }
-
-    /// Every task the app knows about: today, the inbox, earlier unfinished work and the week ahead.
-    var allTasks: [TaskRow] { snapshot.tasks + inbox + carryover + upcoming.flatMap(\.tasks) }
-
-    func task(_ id: String?) -> TaskRow? {
-        guard let id else { return nil }
-        return allTasks.first { $0.id == id } ?? (snapshot.runningTask?.id == id ? snapshot.runningTask : nil)
     }
 
     /// The day a task is planned for, or nil for the inbox.

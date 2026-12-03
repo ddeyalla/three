@@ -92,6 +92,15 @@ struct TaskJSON: Encodable {
     let focusedMinutes: Int, status: String, strict: Bool, linear: String?, tags: [String]
 }
 
+extension TaskJSON {
+    init(_ row: TaskRow, number: Int) {
+        self.init(number: number, id: row.id, title: row.task.title, category: row.category.name,
+                  blockMinutes: row.task.blockMinutes, focusedMinutes: Int(row.focusedSeconds / 60),
+                  status: row.task.status.rawValue, strict: row.task.strict, linear: row.task.linearRef,
+                  tags: row.tags.map(\.name))
+    }
+}
+
 struct SessionJSON: Encodable {
     let id: String, kind: String, taskId: String?, startedAt: Date, plannedEnd: Date
     let paused: Bool, remainingSeconds: Int
@@ -104,11 +113,7 @@ struct DayJSON: Encodable {
 
 func dayJSON(_ snap: DaySnapshot) -> DayJSON {
     let now = Date()
-    let tasks = snap.tasks.filter { $0.task.status != .dropped }.enumerated().map { i, r in
-        TaskJSON(number: i + 1, id: r.id, title: r.task.title, category: r.category.name, blockMinutes: r.task.blockMinutes,
-                 focusedMinutes: Int(r.focusedSeconds / 60), status: r.task.status.rawValue, strict: r.task.strict,
-                 linear: r.task.linearRef, tags: r.tags.map(\.name))
-    }
+    let tasks = snap.tasks.filter { $0.task.status != .dropped }.enumerated().map { i, r in TaskJSON(r, number: i + 1) }
     let running = snap.running.map {
         SessionJSON(id: $0.id, kind: $0.kind.rawValue, taskId: $0.taskId, startedAt: $0.startedAt, plannedEnd: $0.plannedEnd,
                     paused: $0.isPaused, remainingSeconds: Int($0.remaining(at: now)))
@@ -312,11 +317,8 @@ struct Done: ParsableCommand {
         let s = try store()
         let today = try s.snapshot()
         let row = try s.resolveTask(task, today: today.day, requireOpen: true)
-        if today.running?.taskId == row.id {
-            try s.finishFocus(outcome: .done, rating: .okay, note: note, markTaskDone: true)
-        } else {
-            try s.setTaskStatus(row.id, .done)
-        }
+        // Core ends this task's running block, if any, in the same write; no rating is invented for it.
+        try s.setTaskStatus(row.id, .done, sessionNote: note)
         if !today.tasks.contains(where: { $0.id == row.id }) { print("Done: \(row.task.title) [\(row.id)].") }
         printDay(try s.snapshot())
     }
@@ -380,11 +382,7 @@ struct Inbox: ParsableCommand {
     func run() throws {
         let rows = try store().inbox()
         if common.json {
-            try emit(rows.enumerated().map { i, r in
-                TaskJSON(number: i + 1, id: r.id, title: r.task.title, category: r.category.name, blockMinutes: r.task.blockMinutes,
-                         focusedMinutes: 0, status: r.task.status.rawValue, strict: r.task.strict, linear: r.task.linearRef,
-                         tags: r.tags.map(\.name))
-            })
+            try emit(rows.enumerated().map { i, r in TaskJSON(r, number: i + 1) })
         } else {
             printInbox(rows)
         }
@@ -533,11 +531,7 @@ struct Logbook: ParsableCommand {
         if common.json {
             struct D: Encodable { let date: String, tasks: [TaskJSON] }
             return try emit(log.map { d in
-                D(date: d.day.rawValue, tasks: d.tasks.enumerated().map { i, r in
-                    TaskJSON(number: i + 1, id: r.id, title: r.task.title, category: r.category.name, blockMinutes: r.task.blockMinutes,
-                             focusedMinutes: Int(r.focusedSeconds / 60), status: r.task.status.rawValue, strict: r.task.strict,
-                             linear: r.task.linearRef, tags: r.tags.map(\.name))
-                })
+                D(date: d.day.rawValue, tasks: d.tasks.enumerated().map { i, r in TaskJSON(r, number: i + 1) })
             })
         }
         if log.isEmpty { return print("Nothing finished in the last \(days) days.") }
@@ -738,7 +732,7 @@ struct Tags: ParsableCommand {
     }
 
     static func id(_ name: String, _ s: Store) throws -> String {
-        let clean = name.hasPrefix("@") ? String(name.dropFirst()) : name
+        let clean = Tag.clean(name)
         guard let t = try s.tags(includeArchived: true).first(where: { $0.name.caseInsensitiveCompare(clean) == .orderedSame }) else {
             throw ValidationError("No tag named \"\(clean)\".")
         }

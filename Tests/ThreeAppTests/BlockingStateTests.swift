@@ -30,7 +30,7 @@ struct BlockingStateTests {
         return try store.startFocus(taskId: task.id, minutes: 25, now: now)
     }
 
-    private func site(_ store: Store, _ name: String) throws -> BlockRule {
+    @discardableResult private func site(_ store: Store, _ name: String) throws -> BlockRule {
         try store.addBlockRule(.domain(BlockDomain(parsing: name)), now: monday)
     }
 

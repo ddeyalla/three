@@ -51,9 +51,9 @@ public struct DaySnapshot: Sendable {
     /// When the snapshot was read; `focusedSeconds` counts the running session up to here.
     public var takenAt: Date
 
-    public var plannedMinutes: Int { tasks.filter { $0.task.status != .dropped && $0.task.status != .carried }.reduce(0) { $0 + $1.task.blockMinutes } }
+    public var plannedMinutes: Int { tasks.filter { $0.task.status.countsTowardPlan }.reduce(0) { $0 + $1.task.blockMinutes } }
     public var doneCount: Int { tasks.filter { $0.task.status == .done }.count }
-    public var activeTaskCount: Int { tasks.filter { $0.task.status != .dropped && $0.task.status != .carried }.count }
+    public var activeTaskCount: Int { tasks.filter { $0.task.status.countsTowardPlan }.count }
     public var nextTask: TaskRow? { tasks.first { $0.task.status.isOpen && $0.id != running?.taskId } }
 
     /// A task's focused time at `now`, counting the running session live.
@@ -244,7 +244,7 @@ extension Store {
     }
 
     func checkCap(_ dayTasks: [FocusTask]) throws {
-        guard dayTasks.filter({ $0.status != .dropped && $0.status != .carried }).count < Rules.maxTasks else {
+        guard dayTasks.filter(\.status.countsTowardPlan).count < Rules.maxTasks else {
             throw ThreeError.tooManyTasks
         }
     }
@@ -254,7 +254,9 @@ extension Store {
         try write { db in try insertTask(new, plan: planRow(day, source: source, db), source: source, db) }
     }
 
-    /// Replaces the day's untouched tasks with `tasks`. Tasks that already have focus time stay.
+    /// Replaces the day's untouched tasks with `tasks`. Untouched means still to do, never focused on and not
+    /// carried in. Everything else stays: worked, done, partial and dropped tasks, and accepted carry-over copies,
+    /// whose sources are already marked carried and can't be carried again.
     public func setPlan(_ tasks: [NewTask], day: DayKey, source: Source, commit: Bool) throws {
         try write { db in
             var plan = try planRow(day, source: source, db)
@@ -263,7 +265,8 @@ extension Store {
                 throw ThreeError.invalid("A draft cannot replace a committed plan. Replan explicitly with commit=true.")
             }
             let worked = Set(try String.fetchAll(db, sql: "SELECT DISTINCT taskId FROM session WHERE taskId IS NOT NULL"))
-            for var t in try liveTasks(plan.id, db) where !worked.contains(t.id) {
+            for var t in try liveTasks(plan.id, db)
+            where t.status == .todo && !worked.contains(t.id) && t.carriedFromTaskId == nil {
                 t.deletedAt = Date(); t.updatedAt = Date()
                 try t.update(db)
             }
@@ -293,8 +296,10 @@ extension Store {
         }
     }
 
+    /// `sessionNote` lands on the task's running focus block when this status change ends it.
     public func updateTask(_ id: String, title: String? = nil, category: String? = nil,
-                           blockMinutes: Int? = nil, status: TaskStatus? = nil, notes: String? = nil) throws {
+                           blockMinutes: Int? = nil, status: TaskStatus? = nil, notes: String? = nil,
+                           sessionNote: String? = nil) throws {
         try write { db in
             var t = try editableTask(id, db)
             if let title {
@@ -308,14 +313,17 @@ extension Store {
                 t.blockMinutes = blockMinutes
             }
             if let status {
-                guard t.status != .carried || status == .carried else {
+                guard t.status != .carried else {
                     throw ThreeError.invalid("That task already moved to another day.")
+                }
+                // Carried means an accepted copy exists on a later day; only carrying creates one.
+                guard status != .carried else {
+                    throw ThreeError.invalid("Carry the task to a later day instead of setting it to carried.")
                 }
                 if status == .active, try runningSession(db)?.taskId != id {
                     throw ThreeError.invalid("Start focus to activate a task.")
                 }
-                if let planId = t.dayPlanId, (t.status == .dropped || t.status == .carried),
-                   status != .dropped && status != .carried {
+                if let planId = t.dayPlanId, !t.status.countsTowardPlan, status.countsTowardPlan {
                     try checkCap(liveTasks(planId, db))
                 }
                 t.status = status
@@ -327,6 +335,7 @@ extension Store {
             // A closed task can't keep a timer running: done ends its block as done, otherwise as stopped.
             if let status, !status.isOpen, var s = try runningSession(db), s.taskId == id {
                 if status == .done { s.outcome = .done }
+                if let sessionNote, !sessionNote.isEmpty { s.note = sessionNote }
                 try end(&s, reason: status == .done ? .completed : .stopped, at: Date(), db)
             }
         }
@@ -457,6 +466,11 @@ extension Store {
                 guard decision.decision == .accepted, let copyId = decision.copyTaskId,
                       let copy = try FocusTask.fetchOne(db, key: copyId) else {
                     throw ThreeError.invalid("That work has already been dismissed.")
+                }
+                // A removed copy isn't a successful carry. Its lineage still holds the source, so refuse.
+                guard copy.deletedAt == nil else {
+                    let day = decision.destinationDay.map { " on \($0)" } ?? ""
+                    throw ThreeError.invalid("That work was carried\(day), but its copy there was removed.")
                 }
                 let destination: DayKey
                 if let day {
@@ -624,8 +638,8 @@ extension Store {
                        arguments: [done, now, id])
     }
 
-    public func setTaskStatus(_ id: String, _ status: TaskStatus) throws {
-        try updateTask(id, status: status)
+    public func setTaskStatus(_ id: String, _ status: TaskStatus, sessionNote: String? = nil) throws {
+        try updateTask(id, status: status, sessionNote: sessionNote)
     }
 
     /// 5 minutes normally; 15 once you've focused ~100 minutes since the last long break.

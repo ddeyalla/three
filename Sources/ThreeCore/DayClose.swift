@@ -88,7 +88,7 @@ public struct DayCloseSummary: Codable, Equatable, Identifiable, Sendable {
     public let focusedSeconds: TimeInterval
     public var id: String { planId }
     public var plannedMinutes: Int {
-        commitment?.plannedMinutes ?? tasks.filter { $0.status != .dropped && $0.status != .carried }
+        commitment?.plannedMinutes ?? tasks.filter(\.status.countsTowardPlan)
             .reduce(0) { $0 + $1.blockMinutes }
     }
     public var doneCount: Int { tasks.filter { $0.status == .done }.count }
@@ -167,7 +167,7 @@ extension Store {
 
     func captureCommitment(_ plan: DayPlan, at now: Date, _ db: Database) throws {
         guard plan.status == .draft, plan.committedAt == nil else { return }
-        let tasks = try liveTasks(plan.id, db).filter { $0.status != .dropped && $0.status != .carried }
+        let tasks = try liveTasks(plan.id, db).filter(\.status.countsTowardPlan)
             .map { CommittedTask(taskId: $0.id, plannedMinutes: $0.blockMinutes) }
         let json = String(decoding: try JSONEncoder().encode(tasks), as: UTF8.self)
         try db.execute(sql: "INSERT INTO planCommitment(planId, capturedAt, tasksJSON) VALUES(?, ?, ?) ON CONFLICT(planId) DO NOTHING",

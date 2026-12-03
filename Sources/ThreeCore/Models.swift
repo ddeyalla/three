@@ -6,34 +6,82 @@ import GRDB
 public struct DayKey: Hashable, Codable, Comparable, CustomStringConvertible, Sendable {
     public let rawValue: String
 
+    /// Accepts only a real Gregorian date written as exactly "yyyy-MM-dd" in ASCII digits.
+    /// `date(from:)` is lenient (02-30 becomes 03-02), so the date is read back and compared.
     public init?(_ raw: String) {
-        let formatter = DayKey.formatter
-        guard raw.count == 10, let date = formatter.date(from: raw), formatter.string(from: date) == raw else { return nil }
+        guard raw.utf8.count == 10, let (year, month, day) = Self.fields(raw),
+              let date = Self.civilCalendar.date(from: DateComponents(year: year, month: month, day: day)) else { return nil }
+        let parsed = Self.civilCalendar.dateComponents([.year, .month, .day], from: date)
+        guard parsed.year == year, parsed.month == month, parsed.day == day else { return nil }
         rawValue = raw
     }
 
+    /// The Gregorian civil date of `date` in `calendar`'s time zone, whatever the calendar's identifier.
     public init(_ date: Date, calendar: Calendar = .current) {
-        let f = DayKey.formatter
-        f.timeZone = calendar.timeZone
-        rawValue = f.string(from: date)
+        var civil = Self.civilCalendar
+        civil.timeZone = calendar.timeZone
+        let parts = civil.dateComponents([.year, .month, .day], from: date)
+        rawValue = Self.format(year: parts.year!, month: parts.month!, day: parts.day!)
     }
 
     public static var today: DayKey { DayKey(Date()) }
 
     public func adding(days: Int) -> DayKey {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
-        return DayKey(calendar.date(byAdding: .day, value: days, to: Self.formatter.date(from: rawValue)!)!, calendar: calendar)
+        DayKey(Self.civilCalendar.date(byAdding: .day, value: days, to: civilDate)!, calendar: Self.civilCalendar)
     }
 
-    public var startDate: Date {
-        var civil = Calendar(identifier: .gregorian)
-        civil.timeZone = TimeZone(secondsFromGMT: 0)!
-        let components = civil.dateComponents([.year, .month, .day], from: Self.formatter.date(from: rawValue)!)
-        var local = Calendar(identifier: .gregorian)
-        local.timeZone = .current
+    /// Local midnight in the current time zone; where DST skips midnight, whatever `Calendar.date(from:)` resolves it to.
+    public var startDate: Date { startDate(in: .current) }
+
+    func startDate(in timeZone: TimeZone) -> Date {
+        var local = Self.civilCalendar
+        local.timeZone = timeZone
         return local.date(from: components)!
     }
+
+    /// Gregorian in UTC: the time base for civil-day arithmetic. Calendar is a value type, so this is safe to share.
+    static let civilCalendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        return calendar
+    }()
+
+    /// Midnight UTC of this date, for arithmetic in `civilCalendar`.
+    var civilDate: Date { Self.civilCalendar.date(from: components)! }
+
+    private var components: DateComponents {
+        let (year, month, day) = Self.fields(rawValue)!
+        return DateComponents(year: year, month: month, day: day)
+    }
+
+    /// Reads "yyyy-MM-dd" in ASCII digits. The year may be longer than four digits, because
+    /// `init(_:calendar:)` writes years past 9999 that way; only `init?(_:)` insists on ten bytes.
+    private static func fields(_ raw: String) -> (Int, Int, Int)? {
+        let monthStart = raw.utf8.count - 5
+        guard monthStart >= 5 else { return nil }
+        var values = (0, 0, 0)
+        for (offset, byte) in raw.utf8.enumerated() {
+            if offset == monthStart - 1 || offset == monthStart + 2 {
+                guard byte == UInt8(ascii: "-") else { return nil }
+                continue
+            }
+            guard (UInt8(ascii: "0")...UInt8(ascii: "9")).contains(byte) else { return nil }
+            let digit = Int(byte - UInt8(ascii: "0"))
+            if offset < monthStart { values.0 = values.0 * 10 + digit }
+            else if offset < monthStart + 2 { values.1 = values.1 * 10 + digit }
+            else { values.2 = values.2 * 10 + digit }
+        }
+        return values
+    }
+
+    private static func format(year: Int, month: Int, day: Int) -> String {
+        func padded(_ value: Int, _ width: Int) -> String {
+            let digits = String(value)
+            return digits.count >= width ? digits : String(repeating: "0", count: width - digits.count) + digits
+        }
+        return "\(padded(year, 4))-\(padded(month, 2))-\(padded(day, 2))"
+    }
+
     public var description: String { rawValue }
     public static func < (a: DayKey, b: DayKey) -> Bool { a.rawValue < b.rawValue }
 
@@ -49,16 +97,6 @@ public struct DayKey: Hashable, Codable, Comparable, CustomStringConvertible, Se
     public func encode(to encoder: Encoder) throws {
         var c = encoder.singleValueContainer()
         try c.encode(rawValue)
-    }
-
-    private static var formatter: DateFormatter {
-        let f = DateFormatter()
-        f.calendar = Calendar(identifier: .gregorian)
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.timeZone = TimeZone(secondsFromGMT: 0)!
-        f.dateFormat = "yyyy-MM-dd"
-        f.isLenient = false
-        return f
     }
 }
 
@@ -104,6 +142,12 @@ public enum TaskStatus: String, Codable, Sendable, CaseIterable, DatabaseValueCo
     case todo, active, done, partial, dropped, carried
 
     public var isOpen: Bool { self == .todo || self == .active || self == .partial }
+}
+
+extension TaskStatus {
+    /// Whether a task in this status takes one of the day's five slots and its planned minutes.
+    /// Dropped work was let go and carried work lives on as its copy, so neither counts.
+    public var countsTowardPlan: Bool { self != .dropped && self != .carried }
 }
 
 public struct FocusTask: Codable, Hashable, Identifiable, FetchableRecord, PersistableRecord, Sendable {
