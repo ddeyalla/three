@@ -685,26 +685,28 @@ extension Store {
     }
 
     /// Ends the running focus session with the reflection answers, then does what `ending` says and records the
-    /// break choice it implies.
+    /// break choice it implies. `breakMinutes` is the break a caller showed; nil takes the suggestion at `now`.
     public func finishFocus(outcome: Outcome, rating: FocusRating, note: String?, markTaskDone: Bool,
                             expectedSession: Session? = nil, then ending: FocusEnding = .stop,
-                            now: Date = Date()) throws {
+                            breakMinutes: Int? = nil, now: Date = Date()) throws {
         try finishFocus(outcome: outcome, rating: rating, note: note, markTaskDone: markTaskDone,
-                        expectedSession: expectedSession, ending: .success(ending), now: now)
+                        expectedSession: expectedSession, ending: .success(ending), breakMinutes: breakMinutes, now: now)
     }
 
     /// The older shape, kept for the app's reflection panel: a continuation plus an optional break decision that
     /// must agree with it. A disagreeing pair is refused after the running-session checks, before anything is written.
     public func finishFocus(outcome: Outcome, rating: FocusRating, note: String?, markTaskDone: Bool,
                             expectedSession: Session? = nil, continuation: FocusContinuation,
-                            breakDecision: BreakDecision? = nil, now: Date = Date()) throws {
+                            breakDecision: BreakDecision? = nil, breakMinutes: Int? = nil, now: Date = Date()) throws {
         try finishFocus(outcome: outcome, rating: rating, note: note, markTaskDone: markTaskDone,
                         expectedSession: expectedSession,
-                        ending: Result { try FocusEnding(continuation, breakDecision: breakDecision) }, now: now)
+                        ending: Result { try FocusEnding(continuation, breakDecision: breakDecision) },
+                        breakMinutes: breakMinutes, now: now)
     }
 
     private func finishFocus(outcome: Outcome, rating: FocusRating, note: String?, markTaskDone: Bool,
-                             expectedSession: Session?, ending: Result<FocusEnding, any Error>, now: Date) throws {
+                             expectedSession: Session?, ending: Result<FocusEnding, any Error>, breakMinutes: Int?,
+                             now: Date) throws {
         try write { db in
             guard var s = try runningSession(db, settlingAt: now), s.kind == .focus else { throw ThreeError.noRunningSession }
             if let expectedSession, !ReflectionPrompt(session: expectedSession, openedAt: now).matches(s) {
@@ -714,7 +716,7 @@ extension Store {
             try finishFocus(&s, outcome: outcome, rating: rating, note: note, markTaskDone: markTaskDone, now: now, db)
             switch ending {
             case .stop, .stopSkippingBreak: break
-            case .takeBreak: try startBreak(minutes: nil, now: now, db)
+            case .takeBreak: try startBreak(minutes: breakMinutes, now: now, db)
             case .startTask(let id): try startFocus(taskId: id, now: now, db)
             }
             if let decision = ending.breakDecision {

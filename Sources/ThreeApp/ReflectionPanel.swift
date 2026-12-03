@@ -263,8 +263,10 @@ struct ReflectionView: View {
 
     private func finish(then continuation: FocusContinuation, breakDecision: BreakDecision? = nil) {
         if model.perform({
+            // The minutes on the Start break button, so the break that starts is the one it named.
             try model.store.finishFocus(outcome: outcome, rating: rating, note: note, markTaskDone: outcome == .done,
-                                        expectedSession: presentation.session, continuation: continuation, breakDecision: breakDecision)
+                                        expectedSession: presentation.session, continuation: continuation,
+                                        breakDecision: breakDecision, breakMinutes: breakMinutes)
         }) { model.hideReflection() }
     }
 }
