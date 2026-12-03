@@ -124,7 +124,8 @@ struct HistoryRange {
 }
 
 extension Store {
-    /// One consistent read. Elapsed time belongs to Session; no historical pause intervals are inferred.
+    /// Settles an expired pause, then one consistent read. Elapsed time belongs to Session; no historical pause
+    /// intervals are inferred.
     public func historyReport(from: DayKey, through: DayKey, now: Date = Date(),
                               calendar: Calendar = .current) throws -> HistoryReport {
         let range = try HistoryRange(from: from, through: through, calendar: calendar)

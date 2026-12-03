@@ -230,7 +230,9 @@ struct BlockingStateTests {
         #expect(link(ours).value == "Waiting for the extension")
 
         let stale = try profile("stale", seen: now.addingTimeInterval(-600))
+        // Chrome being closed offers Remove too, but nothing is connected: setup must not show it as done.
         #expect(link(ours, [stale], running: false).value == "Chrome isn't open")
+        #expect(link(ours, [stale], running: false).action == .remove && !link(ours, [stale], running: false).isConnected)
         #expect(link(ours, [stale], running: true).value == "Not connected")
         #expect(link(ours, [try profile("old", version: "0.0.1")]).value == "Extension needs an update")
         #expect(link(ours, [try profile("closed", access: false)]).value == "Needs access to all sites")
@@ -238,6 +240,7 @@ struct BlockingStateTests {
         let good = try profile("good")
         let connected = link(ours, [good, try profile("closed2", access: false)])
         #expect(connected.value == "Connected in 1 profile" && connected.action == .remove && connected.detail != nil)
+        #expect(connected.isConnected)
         #expect(link(.missing, [good]).value == "Connected in 1 profile")
     }
 

@@ -4,7 +4,7 @@ import notify
 import Testing
 @testable import ThreeCore
 
-/// PRODUCT §6: a pause longer than 15 minutes ends the session as stopped, effective 15 minutes after the pause,
+/// PRODUCT §6: a pause that reaches 15 minutes ends the session as stopped, effective 15 minutes after the pause,
 /// with the paused time counted up to that moment. Every reader sees it, with or without the app.
 @Suite struct PauseExpiryTests {
     private let day = DayKey("2026-11-10")!
@@ -74,6 +74,41 @@ import Testing
         let next = try store.startFocus(taskId: task.id, minutes: 25, now: after)
         #expect(next.id != session.id)
         #expect(try saved(store, session.id).endedAt == expiry)
+    }
+
+    /// A timer write that finds nothing running still keeps the end it settled: its refusal can't roll that back.
+    @Test func aRefusedTimerWriteStillPersistsTheEnd() throws {
+        let (store, _, session) = try pausedStore()
+        #expect(throws: ThreeError.noRunningSession) { try store.resume(now: expiry.addingTimeInterval(5)) }
+        let row = try saved(store, session.id)
+        #expect(row.endedAt == expiry && row.endReason == .stopped)
+    }
+
+    /// Writes that use the real clock settle first too, and never write back a task as it was before the settle.
+    @Test func movingATaskAfterItsPauseEndedKeepsItPartial() throws {
+        let (store, task, _) = try pausedStore()
+        try store.schedule(task.id, on: nil)
+        #expect(try status(store, task.id) == .partial)
+    }
+
+    /// The off-main loaders behind History, Trends and Tags settle first too, and read what their sync twins read.
+    @Test func reportLoadersEndAPausePastItsLimit() async throws {
+        let after = expiry.addingTimeInterval(30)
+        let (history, _, first) = try pausedStore()
+        let loaded = try await history.loadHistoryReport(from: day, through: day, now: after)
+        #expect(try saved(history, first.id).endedAt == expiry)
+        #expect(loaded.days.flatMap(\.sessions).first?.session.endedAt == expiry)
+        #expect(try loaded == history.historyReport(from: day, through: day, now: after))
+
+        let (stats, _, second) = try pausedStore()
+        let report = try await stats.loadStats(from: day, through: day, now: after)
+        #expect(try saved(stats, second.id).endedAt == expiry)
+        #expect(try report == stats.stats(from: day, through: day, now: after))
+        await #expect(throws: ThreeError.self) { try await stats.loadStats(through: day.adding(days: 1), now: after) }
+
+        let (tags, _, third) = try pausedStore()
+        _ = try await tags.loadTagSummaries(now: after)
+        #expect(try saved(tags, third.id).endedAt == expiry)
     }
 
     @Test func aSecondStoreOnTheSameFileSeesTheSessionEnded() throws {

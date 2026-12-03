@@ -47,7 +47,7 @@ The [Metrics](#metrics) section defines what we measure and records the baseline
 
 | ID | Impact | Status | Where | Problem |
 | --- | --- | --- | --- | --- |
-| PERF-2 | high | fixed | `Models.swift` `DayKey` | `formatter` is a computed `static var`, so every `DayKey(Date)`, `DayKey(String)`, `adding(days:)`, `startDate` and every database or JSON decode of a day builds a new `DateFormatter`, at about 229 to 290 µs each against about 3 µs with calendar components. This is the root cause of most History, Stats, logbook and tag-summary cost. |
+| PERF-2 | high | fixed | `Models.swift` `DayKey` | `formatter` is a computed `static var`, so every `DayKey(Date)`, `DayKey(String)`, `adding(days:)`, `startDate` and every database or JSON decode of a day builds a new `DateFormatter`, at about 150 to 290 µs each, depending on the run, against under 1 µs with calendar components. This is the root cause of most History, Stats, logbook and tag-summary cost. |
 | PERF-6 | med | fixed | `PlanningController.check` via `AppModel.tick` | The 1 Hz tick clears a 1-second throttle on every tick, so the app opens two IMMEDIATE write transactions per second (`claimPlanningRun`, which opens even when planning is disabled, and `takePlanningNotice` on the main actor). That is about 120 writer-lock acquisitions per idle minute, competing with the CLI, MCP and the native host. |
 | PERF-1 | high | fixed (round 2) | `Tags.swift` `tagSummaries` | Runs on the main thread on every reload over all history. PERF-2 removes most of the per-row cost. Moving it off the reload path is part of the deferred AppModel work. |
 | PERF-3 | high | fixed (round 2) | `AppModel.perform` + `ChangeSignal` | Every action reloads twice (once from `perform`, once from its own Darwin notification). Each reload is about 19 transactions. Coalescing needs a design, because Darwin notify does not say who posted. |
@@ -116,7 +116,7 @@ Each metric has a script or test that reproduces it.
 | Open bugs | 1 high, 6 medium (BUG-APP-3 plausible, not reproduced), 9 low. BUG-CORE-5 needs a product decision before it counts as a bug, so it is not included |
 | Tests | 319 Swift (229 core, 90 app) + 22 extension, all passing; `make test` 1 min 47 s |
 | Warnings | 5, all in tests (plus linker search-path notices from the toolchain) |
-| `DayKey(Date)` / `DayKey(String)` | 229 µs / 290 µs per call |
+| `DayKey(Date)` / `DayKey(String)` | 229 µs / 290 µs per call in the first run. Re-measured beside the fix, in the run Results uses: 146 / 185 µs |
 | History and Stats Store-query medians (frozen 366-day fixture, 5 samples, release) | History month 120 ms, History 366 days 1,694 ms, Stats 28 days 285 ms, Stats 366 days 6,423 ms |
 | Same reads through the CLI (parsed) | 164 / 1,746 / 310 / 6,620 ms |
 | Same reads through MCP (parsed) | 287 / 3,742 / 471 / 8,497 ms |
@@ -132,7 +132,7 @@ Measured after all items marked fixed landed, on the same frozen fixture and dri
 | Open bugs from the original findings | 1 high, 6 med, 9 low | 0 high, 2 med (BUG-APP-2; BUG-APP-3, plausible only), 2 low (BUG-APP-7, CQ-CORE-13), all deferred. The independent review below added 1 medium decision and 4 low items |
 | Tests | 319 Swift + 22 extension | 340 Swift (246 core, 94 app) + 24 extension, all passing |
 | Compiler warnings in tests | 5 | 0 |
-| `DayKey` µs per call: init(Date) / init(String) / adding / startDate | 146 / 185 / 332 / 186 | 0.31 / 0.27 / 0.52 / 0.20 (about 470x to 910x) |
+| `DayKey` µs per call: init(Date) / init(String) / adding / startDate | 146 / 185 / 332 / 186 | 0.31 / 0.27 / 0.52 / 0.20 (about 470x to 930x) |
 | History month, Store query | 120 ms | 4.4 ms (27x) |
 | History 366 days, Store query | 1,694 ms | 49 ms (35x) |
 | Stats 28 days, Store query | 285 ms | 24 ms (12x) |
@@ -144,7 +144,7 @@ Measured after all items marked fixed landed, on the same frozen fixture and dri
 
 All four History and Stats reports are identical before and after, once fixture-generated ids and timestamps are set aside. On the final tree, `make test` and all eight integration scripts pass: `test-mcp`, `test-day-close`, `test-history`, `test-stats`, `test-recovery` and `test-planning-supervisor` against the debug `three`, and `test-draft-review` and `test-scheduled-planning` against the debug `Three.app`.
 
-`DayKey` was additionally checked against the old `DateFormatter` implementation with no mismatches over every `yyyy-MM-dd` string from 0000 to 9999 (4.6 million cases), day arithmetic on every valid day (14.6 million), every time zone across 2024 to 2027 DST transitions (6.6 million), and local midnight for every zone and day 2024 to 2027.
+`DayKey` was additionally checked against the old `DateFormatter` implementation with no mismatches over every `yyyy-MM-dd` string from 0000 to 9999 with months 00 to 13 and days 00 to 32, valid or not (4.6 million cases), day arithmetic on every valid day (14.6 million), every time zone across 2024 to 2027 DST transitions (6.6 million), and local midnight for every zone and day 2024 to 2027.
 
 ### Independent review of the fixes
 
@@ -166,11 +166,11 @@ Every item first marked deferred was fixed, except the two parts noted below. Th
 | Item | What changed |
 | --- | --- |
 | BUG-APP-2 | A paused session past its 15-minute limit ends as `stopped` at the limit, for every reader: the app, CLI, MCP, the blocker, day close and scheduled planning. Timer reads may write that ending (`docs/MCP.md` says which reads write). |
-| BUG-APP-3 | Reproduced first in headless Chrome for Testing with the real host: Back restored the swept page from the back/forward cache with no request. The extension now reloads a tab that finishes loading on a site in force; the rule redirects the reload, and the block page takes that history entry, so Back still leaves. While a reload hasn't reached the block page, that tab is not reloaded again for 5 s, so a page the rule fails to redirect cannot loop; the block page's hit clears the hold, so a second Back soon after still works. Verified in Chrome for Testing with the real host: one entry, two same-site entries with Backs 2 s apart, and a trailing-dot host. No new permission. Limits: the restored page shows for a moment, and a restored form POST asks to resubmit (cancelling leaves the page visible). |
+| BUG-APP-3 | Reproduced first in headless Chrome for Testing with the real host: Back restored the swept page from the back/forward cache with no request. The extension now reloads a tab that finishes loading on a site in force; the rule redirects the reload, and the block page takes that history entry, so Back still leaves. A redirected reload finishes on the block page, so a reloaded tab whose next finished load is a web page again was not redirected and is left alone, however long that load took; any other finished load clears the mark, so a second Back soon after still works. Verified in Chrome for Testing with the real host: one entry, two same-site entries, a trailing-dot host, and a form POST result, which Chrome does not restore from the back/forward cache: Back to it makes a request the rule redirects, with no resubmit prompt. No new permission. Limit: the restored page shows for a moment. |
 | BUG-APP-7 | `BrowserState` keeps the oldest rules that fit Chrome's 1 MiB message and 4,000-rule caps and counts the rest in `omittedRules`; `three block status` says so. |
 | CQ-CORE-13 | A soft-deleted plan row is revived as a fresh draft (its tasks stay deleted, its stale commitment is dropped), and a closed day is refused. |
 | PERF-1, PERF-4 | Tag summaries are read off the main thread, only while the Tags view is open. History, Trends, Tags and Day Close are keyed on the data revision and day; History, Trends and Tags read off the main thread and cancel a superseded read. |
-| PERF-3 | Migration v14 adds a one-row `dataRevision` bumped by triggers on every data table. The app reloads only when the revision moved, so an action reloads once, not twice. |
+| PERF-3 | Migration v14 adds a one-row `dataRevision` bumped by triggers for app data changes; heartbeat-only `browserClient.seenAt` updates are excluded. The app uses it to skip duplicate change-signal reloads, so an action reloads once, not twice. Timer, recovery, day and day-close transitions still reload on the tick. |
 | PERF-5 | Stats buckets events by day and tag once, and works out tag focus once per session. |
 | PERF-7 | Migration v13 adds the indexes for the reads that run every reload and every 15 seconds (index-only). |
 | PERF-8, PERF-9 | The timeline lays out once per update, `setPlan` reads only the candidate tasks, and `task(matching:)` tries the exact id first. |
@@ -198,7 +198,7 @@ An independent correctness review of `a696d2b..HEAD` found nothing serious and t
 
 ### Results, second round
 
-Same fixture and driver as the baseline. Read medians measured at 4318d80; the later wave did not touch the History or Stats code.
+Same fixture and driver as the baseline. Read medians measured at 4318d80; later commits changed report views and tag loading, but not the Core `History.swift` or `Stats.swift` query implementations.
 
 | Metric | Baseline | After round 1 | After round 2 |
 | --- | --- | --- | --- |
@@ -213,7 +213,7 @@ Same fixture and driver as the baseline. Read medians measured at 4318d80; the l
 | Reloads per local action / per external change | 2 / 2 | 2 / 2 | 1 / 1 |
 | Idle write transactions per minute | about 120 | 0 (planning off) | 0 (planning off) |
 | Static: source files / lines | 60 / 15,640 | not recorded | 77 / 16,777 |
-| Static: files over 500 lines / `try!` / `@unchecked Sendable` / `DateFormatter()` | 7 / 5 / 3 / 7 | 7 / 5 / 3 / 5 | 4 / 4 / 3 / 5 |
+| Static: files over 500 lines / `try!` / `@unchecked Sendable` / `DateFormatter()` | 7 / 5 / 3 / 7 | 7 / 5 / 3 / 5 | 4 / 4 / 3 / 3 (counting only standalone `DateFormatter()`; the earlier columns also counted the two `ISO8601DateFormatter()` calls. The review fixes brought it to 2) |
 
 All four History and Stats reports are identical to the baseline once fixture ids and timestamps are set aside, and MCP output is byte-identical on the 119-call capture. On the final tree `make test`, all six CLI integration scripts and both app scripts pass. No file in `ThreeApp` is over 500 lines; the four still over are `Three.swift` (767), `Operations.swift` (760), `MCP.swift` (574) and `Blocker.swift` (559).
 

@@ -15,7 +15,7 @@ struct ChromeSetupSheet: View {
         let setup = ChromeSetup.forThisApp
         let current = revision >= 0 && setup.isCurrent
         let link = ChromeLink(manifest: setup.manifestStatus(), launcher: setup.launcher.path, browsers: model.blocking.status.browsers,
-                              chromeRunning: true, now: model.blocking.now)
+                              chromeRunning: ChromeLink.chromeIsRunning, now: model.blocking.now)
         VStack(alignment: .leading, spacing: Space.xl) {
             Text("Set up Chrome")
                 .font(Typo.heading)
@@ -59,7 +59,7 @@ struct ChromeSetupSheet: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             step(3, "Wait for Chrome to connect") {
-                if link.action == .remove {
+                if link.isConnected {
                     Label(link.value, systemImage: "checkmark.circle.fill")
                 } else {
                     HStack(spacing: Space.sm) {

@@ -330,7 +330,7 @@ extension Store {
         guard let planId = task.dayPlanId, let plan = try DayPlan.fetchOne(db, key: planId), plan.deletedAt == nil else {
             throw ThreeError.invalid("That task isn't planned for a day.")
         }
-        guard try runningSession(db, settlingAt: now)?.taskId != id else { throw ThreeError.invalid("Finish the running block before moving its task.") }
+        guard try runningSession(db)?.taskId != id else { throw ThreeError.invalid("Finish the running block before moving its task.") }
         guard try Session.filter(Column("taskId") == id && Column("reflectionPending") == true).fetchCount(db) == 0 else {
             throw ThreeError.invalid("Review the saved reflection before carrying or dismissing this task.")
         }
@@ -346,7 +346,7 @@ extension Store {
 
     @discardableResult
     public func dismissCarry(_ id: String, now: Date = Date()) throws -> CarryDecision {
-        try write { db in
+        try write(settlingAt: now) { db in
             if let existing = try CarryDecision.fetchOne(db, key: id) {
                 guard existing.decision == .dismissed else { throw ThreeError.invalid("That work has already been accepted.") }
                 return existing

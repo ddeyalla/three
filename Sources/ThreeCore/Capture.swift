@@ -71,9 +71,10 @@ extension Store {
 
     /// Plans a task for `day`, or returns it to the inbox when `day` is nil. Planning respects the five-task cap.
     public func schedule(_ id: String, on day: DayKey?) throws {
-        try write { db in
+        let now = Date()
+        try write(settlingAt: now) { db in
             var t = try editableTask(id, db)
-            if try runningSession(db, settlingAt: Date())?.taskId == id {
+            if try runningSession(db)?.taskId == id {
                 throw ThreeError.invalid("Finish the running block before moving its task.")
             }
             let plan = try day.map { try planRow($0, source: .app, db) }
@@ -92,7 +93,7 @@ extension Store {
                 t.status = .todo
                 try clearDismissal(id, db)
             }
-            t.updatedAt = Date()
+            t.updatedAt = now
             try t.update(db)
         }
     }

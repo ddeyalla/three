@@ -18,7 +18,7 @@ extension Store {
         }
     }
 
-    /// Inclusive local dates, bounded to one year per read.
+    /// Inclusive local dates, bounded to one year per read. Settles an expired pause first, which writes.
     public func history(from: DayKey, through to: DayKey) throws -> [Session] {
         let range = try HistoryRange(from: from, through: to)
         try settleExpiredPause()

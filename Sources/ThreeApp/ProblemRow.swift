@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// A message under the control it's about: the warning icon when it's a problem, the text, then anything trailing
-/// such as a fix or a dismiss button. Every inline error and hint in the app uses it.
+/// such as a fix or a dismiss button. Use it for inline errors and hints, so they share one layout.
 struct ProblemRow<Trailing: View>: View {
     let message: String
     var isProblem = true

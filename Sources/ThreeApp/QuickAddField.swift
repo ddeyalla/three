@@ -33,7 +33,7 @@ struct QuickAddField: View {
                     .textFieldStyle(.plain)
                     .focused($focused)
                     .onSubmit(submit)
-                    .help("#category, @tag, a duration like 45m, and today, tomorrow, a weekday or inbox")
+                    .help("#category, @tag, a duration like 45m, and today, tomorrow, a weekday, inbox or someday")
             }
             .frame(height: 36)
             HStack(spacing: Space.sm) {

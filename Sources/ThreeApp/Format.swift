@@ -51,17 +51,9 @@ enum Format {
         return "\(a) → \(b)"
     }
 
-    /// "Mon 2", or "Monday November 2 2026" in full, in the Mac's language. A day key is a calendar date, so it is
-    /// parsed in UTC to stay on the same date anywhere.
+    /// "Mon 2", or "Monday, November 2, 2026" in full, in the Mac's language. The day's local start is on that date
+    /// in the zone it is formatted in; the format styles cache their formatters, so a list of days builds none.
     static func historyDay(_ day: DayKey, full: Bool = false) -> String {
-        let formatter = DateFormatter()
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "yyyy-MM-dd"
-        let date = formatter.date(from: day.rawValue)!
-        formatter.locale = .current
-        formatter.setLocalizedDateFormatFromTemplate(full ? "EEEE MMMM d yyyy" : "EEE d")
-        return formatter.string(from: date)
+        day.startDate.formatted(full ? .dateTime.weekday(.wide).month(.wide).day().year() : .dateTime.weekday(.abbreviated).day())
     }
 }

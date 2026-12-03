@@ -114,6 +114,8 @@ struct NotesField: View {
     @Environment(AppModel.self) private var model
     let row: TaskRow
     @State private var text = ""
+    /// Typing not saved yet, for the task it was typed into.
+    @State private var pending: (id: String, notes: String)?
     @State private var save: Task<Void, Never>?
 
     var body: some View {
@@ -123,16 +125,29 @@ struct NotesField: View {
             .foregroundStyle(.secondary)
             .lineLimit(1...8)
             .onAppear { text = row.task.notes }
-            .onChange(of: row.id) { text = row.task.notes }
+            .onChange(of: row.id) { flush(); text = row.task.notes }
             .onChange(of: text) {
                 save?.cancel()
-                let value = text, id = row.id
-                guard value != row.task.notes else { return }
+                guard text != row.task.notes else { pending = nil; return }
+                pending = (row.id, text)
                 save = Task {
                     try? await Task.sleep(for: .milliseconds(600))
                     guard !Task.isCancelled else { return }
-                    model.perform { try model.store.updateTask(id, notes: value) }
+                    flush()
                 }
             }
+            .onDisappear(perform: flush)
+    }
+
+    /// Saves pending typing now, so closing the card or switching tasks keeps it. A task removed while the save
+    /// waited has nothing left to save to, which is not an error.
+    private func flush() {
+        save?.cancel()
+        save = nil
+        guard let pending else { return }
+        self.pending = nil
+        model.perform {
+            do { try model.store.updateTask(pending.id, notes: pending.notes) } catch ThreeError.noSuchTask(_) {}
+        }
     }
 }

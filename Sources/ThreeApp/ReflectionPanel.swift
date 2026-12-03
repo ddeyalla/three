@@ -102,7 +102,9 @@ struct ReflectionView: View {
         .onChange(of: nextId) { model.reflectionActivity(note: note) }
         .onChange(of: note) { model.reflectionActivity(note: note) }
         // The block keeps counting while the panel is open, so the suggestion can reach the long break.
-        .onChange(of: Int(model.now.timeIntervalSinceReferenceDate / 60)) { breakMinutes = model.suggestedBreakMinutes() }
+        .onChange(of: Int(model.now.timeIntervalSinceReferenceDate / 60)) {
+            if !presentation.isSaved { breakMinutes = model.suggestedBreakMinutes() }
+        }
     }
 
     private var header: some View {

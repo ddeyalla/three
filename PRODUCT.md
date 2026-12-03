@@ -157,7 +157,7 @@ Plus one streak number: days in a row on which you committed a plan and finished
 ## 6. Timer and break rules
 
 - **Length:** a session defaults to the smaller of (block time left, preferred session length, default 45 min). A 90-minute block runs as 2 × 45 by default. You can drag the dial to change it.
-- **Pause:** allowed. Paused time is recorded and doesn't count as focus. A pause longer than 15 minutes ends the session as `stopped`, 15 minutes after it was paused, whether or not Three is open. The app, the CLI, MCP and the blocker all report it ended; resuming before then carries on as usual.
+- **Pause:** allowed. Paused time is recorded and doesn't count as focus. A pause that reaches 15 minutes ends the session as `stopped`, 15 minutes after it was paused, whether or not Three is open. The app, the CLI, MCP and the blocker all report it ended; resuming before then carries on as usual.
 - **Overrun:** at 0:00 the reflection panel appears. If you keep working without answering, the timer counts up in amber (`+04:12`), and the overrun is logged as focus.
 - **Breaks:** 5 min after a session; 15 min after about 100 minutes of focus without a long break. Breaks are always optional. Skipped breaks are counted and shown in the day summary, not nagged about.
 - **Break-end:** a soft chime and a notification: "Break's over. Next: <task> (45m)" with a **Start** action.
@@ -249,10 +249,11 @@ This is the core of the product. The CLI and the MCP server are the same binary,
 | Tool | Purpose |
 |---|---|
 | `get_today` / `get_day(date)` | The plan, tasks, sessions, and free time left after meetings |
-| `plan_day(date, tasks[], commit=false)` | Create or replace a draft plan. Replaces only untouched tasks (to do, never focused, not carried in); done, worked, dropped and carried-in tasks stay. Each task has `{title, category, block_minutes, scheduled_start?, linear?, notes?}`. Enforces the 5-task limit and warns above 3. |
+| `plan_day(date, tasks[], commit=false)` | Create or replace a draft plan. Replaces only untouched tasks (to do, never focused, not carried in); done, worked, partial, dropped, carried and carried-in tasks stay. Each task has `{title, category, block_minutes, scheduled_start?, linear?, notes?}`. Enforces the 5-task limit and warns above 3. |
 | `add_task(date, …)` / `update_task(id, …)` / `remove_task(id)` | Edit a plan |
 | `commit_day(date)` | Commit a draft. Writes the plan blocks to the calendar. |
 | `set_task_status(id, status, note?)` | Mark todo, done, partial or dropped. Carrying goes through `carry_task`. |
+| `carry_task(id, date?)` | Accept unfinished work onto a later day, the next day by default: the original is marked carried and a copy with its steps and tags joins that day. |
 | `start_focus(task_id?, minutes?)` / `pause` / `resume` / `stop` | Control the timer. Without a `task_id`, starts the next task. |
 | `get_status` | What's running right now, and the time left |
 | `get_carryover(date)` | Unfinished tasks from earlier days |

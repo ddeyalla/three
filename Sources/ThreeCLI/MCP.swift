@@ -97,7 +97,7 @@ private enum MCPTool: String, CaseIterable {
         case .getDay:
             ("Read a local day's plan and sessions.", [("date", .date)], ["date"], true)
         case .planDay:
-            ("Replace untouched tasks in a draft. Defaults to commit=false for human review. Committed days require explicit commit=true replanning. Closed days are immutable. Untouched means todo, never focused and not carried in. Worked, done, partial and dropped tasks and accepted carry-over copies remain; all but dropped count toward five. Do not re-add carried work. Warns above three.", [("date", .date), ("tasks", .array(of: .task, maxItems: Rules.maxTasks)), ("commit", .boolean(default: false))], ["date", "tasks"], false)
+            ("Replace untouched tasks in a draft. Defaults to commit=false for human review. Committed days require explicit commit=true replanning. Closed days are immutable. Untouched means todo, never focused and not carried in. Worked, done, partial, dropped and carried tasks and accepted carry-over copies remain; all but dropped and carried count toward five. Do not re-add carried work. Warns above three.", [("date", .date), ("tasks", .array(of: .task, maxItems: Rules.maxTasks)), ("commit", .boolean(default: false))], ["date", "tasks"], false)
         case .commitDay:
             ("Commit a draft only on the person's request. No calendar events are written before v0.5.", [("date", .date)], ["date"], false)
         case .addTask:

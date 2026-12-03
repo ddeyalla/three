@@ -208,10 +208,30 @@ test('a page the rule fails to redirect is reloaded once, not in a loop', async 
   const [port] = fake.ports;
   port.fromHost(state());
   await settle();
-  // Each reload finishes on the same blocked address, as if no rule redirected it.
-  for (let i = 0; i < 3; i += 1) {
+  // The restored page finishes, then the reload finishes on the same blocked address, as if no rule redirected
+  // it. Nothing reloads it again, so nothing else loads in that tab.
+  for (let i = 0; i < 2; i += 1) {
     fake.tabUpdated({ id: 5, url: 'https://reddit.com/', status: 'complete' }, { status: 'complete' });
     await settle();
+  }
+  assert.deepEqual(fake.reloads, [5]);
+});
+
+test('a slow page the rule fails to redirect is not reloaded again when it finally finishes', async () => {
+  const fake = await boot();
+  const [port] = fake.ports;
+  port.fromHost(state());
+  await settle();
+  fake.tabUpdated({ id: 5, url: 'https://reddit.com/', status: 'complete' }, { status: 'complete' });
+  await settle();
+  // The reload takes longer than any fixed window, then finishes on the same blocked address.
+  const realNow = Date.now;
+  Date.now = () => realNow() + 60_000;
+  try {
+    fake.tabUpdated({ id: 5, url: 'https://reddit.com/', status: 'complete' }, { status: 'complete' });
+    await settle();
+  } finally {
+    Date.now = realNow;
   }
   assert.deepEqual(fake.reloads, [5]);
 });
@@ -221,11 +241,10 @@ test('a second Back soon after a redirect still reloads the next restored page',
   const [port] = fake.ports;
   port.fromHost(state());
   await settle();
-  const blockPage = { id: 'ext', url: `chrome-extension://ext/block.html?rule=${REDDIT}`, tab: { id: 5 } };
   fake.tabUpdated({ id: 5, url: 'https://reddit.com/a', status: 'complete' }, { status: 'complete' });
   await settle();
-  // The reload was redirected: the block page loaded in that tab and reported the hit.
-  fake.pageMessage({ type: 'hit', ruleId: REDDIT }, blockPage);
+  // The reload was redirected: the block page finished loading in that tab.
+  fake.tabUpdated({ id: 5, url: `chrome-extension://ext/block.html?rule=${REDDIT}`, status: 'complete' }, { status: 'complete' });
   await settle();
   fake.tabUpdated({ id: 5, url: 'https://reddit.com/b', status: 'complete' }, { status: 'complete' });
   await settle();

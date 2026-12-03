@@ -82,11 +82,22 @@ private func work(_ title: String) -> NewTask {
     let running = try store.addTask(work("Running"), source: .cli)
     let other = try store.addTask(work("Other"), source: .cli)
     try store.startFocus(taskId: running.id)
-    try store.setTaskStatus(other.id, .done, sessionNote: "Not for the running block")
+    try store.setTaskStatus(other.id, .done)
     let snap = try store.snapshot()
     #expect(snap.running?.taskId == running.id)
     #expect(snap.running?.note == nil)
     #expect(snap.tasks.map(\.task.status) == [.active, .done])
+}
+
+@Test func aNoteWithNoRunningBlockOfItsTaskIsRefusedNotDropped() throws {
+    let store = try statusStore()
+    let running = try store.addTask(work("Running"), source: .cli)
+    let other = try store.addTask(work("Other"), source: .cli)
+    try store.startFocus(taskId: running.id)
+    #expect(throws: ThreeError.self) { try store.setTaskStatus(other.id, .done, sessionNote: "Not for the running block") }
+    let snap = try store.snapshot()
+    #expect(snap.running?.taskId == running.id && snap.running?.note == nil)
+    #expect(snap.tasks.map(\.task.status) == [.active, .todo])
 }
 
 // MARK: Scheduling

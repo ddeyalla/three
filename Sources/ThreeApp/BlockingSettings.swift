@@ -35,7 +35,7 @@ struct BlockingSettings: View {
     var body: some View {
         let setup = ChromeSetup.forThisApp
         let link = ChromeLink(manifest: setup.manifestStatus(), launcher: setup.launcher.path, browsers: state.status.browsers,
-                              chromeRunning: !NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").isEmpty,
+                              chromeRunning: ChromeLink.chromeIsRunning,
                               now: state.now)
         Form {
             Section {

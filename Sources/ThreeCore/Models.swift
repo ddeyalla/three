@@ -229,7 +229,7 @@ public struct Session: Codable, Hashable, Identifiable, FetchableRecord, Persist
     public var isRunning: Bool { endedAt == nil }
     public var isPaused: Bool { pausedAt != nil }
 
-    /// A pause longer than this ends the session as stopped (PRODUCT §6). The same bound lets go of blocking,
+    /// A pause that reaches this limit ends the session as stopped (PRODUCT §6). The same bound lets go of blocking,
     /// so the timer and the blocker end a forgotten pause at the same instant.
     public static let pauseLimit: TimeInterval = BlockPolicy.staleSessionGrace
 

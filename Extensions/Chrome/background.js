@@ -39,22 +39,22 @@ async function sweep(rules) {
 // blocked site shows again, even one swept a moment ago. A reload does make a request: the rule redirects it,
 // and the block page takes that history entry instead of adding one, so Back can still leave. Only a finished
 // load counts; while a tab is loading, its rule may be redirecting it, and a reload would reload the page before.
-// A reload whose redirect hasn't reached the block page yet holds off another reload of that tab for
-// RELOAD_GAP_MS, so a page the rule fails to redirect cannot reload forever. The block page's hit clears it, so
-// pressing Back again soon after still reloads the next restored page.
-const RELOAD_GAP_MS = 5000;
-const lastReload = new Map();
+// A redirected reload finishes on the block page, never on a web page. So a tab reloaded here whose next finished
+// load is a web page again was not redirected, and is left as it is rather than reloaded forever, however long
+// that load took. Any other finished load, such as the block page, clears the mark, so pressing Back again soon
+// after still reloads the next restored page.
+const reloaded = new Set();
 chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
-  if (info.status !== 'complete' || !/^https?:/.test(tab.url ?? '')) return;
+  if (info.status !== 'complete') return;
   serial(async () => {
-    const now = Date.now();
-    if (now - (lastReload.get(tabId) ?? 0) < RELOAD_GAP_MS) return;
-    if (!tabsToBlock([tab], rulesInForce(await stored(), now)).length) return;
-    lastReload.set(tabId, now);
-    await chrome.tabs.reload(tabId).catch(() => {});
+    const pending = reloaded.delete(tabId);
+    if (pending || !/^https?:/.test(tab.url ?? '')) return;
+    if (!tabsToBlock([tab], rulesInForce(await stored(), Date.now())).length) return;
+    reloaded.add(tabId);
+    await chrome.tabs.reload(tabId).catch(() => reloaded.delete(tabId));
   });
 });
-chrome.tabs.onRemoved.addListener((tabId) => lastReload.delete(tabId));
+chrome.tabs.onRemoved.addListener((tabId) => reloaded.delete(tabId));
 
 async function clientId() {
   const { clientId: id } = await chrome.storage.local.get('clientId');
@@ -127,7 +127,6 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 chrome.runtime.onMessage.addListener((msg, sender) => {
   if (sender.id !== chrome.runtime.id || !sender.url?.startsWith(chrome.runtime.getURL('block.html'))) return;
   if (msg?.type !== 'hit' || typeof msg.ruleId !== 'string') return;
-  if (sender.tab?.id !== undefined) lastReload.delete(sender.tab.id);
   serial(async () => {
     if (!port || !rulesInForce(await stored(), Date.now()).some((r) => r.id === msg.ruleId)) return;
     try { port.postMessage({ type: 'hit', ruleId: msg.ruleId }); } catch { /* disconnected */ }

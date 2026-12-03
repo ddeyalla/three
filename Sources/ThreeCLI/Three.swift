@@ -308,7 +308,7 @@ struct Stop: ParsableCommand {
 struct Done: ParsableCommand {
     static let configuration = CommandConfiguration(abstract: "Mark a task done (ends its running session).")
     @Argument(help: "Task number, or id on any day.") var task: String
-    @Option(help: "One-line note for the session.") var note: String?
+    @Option(help: "One-line note for the running block of this task. Refused when the task has none.") var note: String?
 
     func run() throws {
         let s = try store()

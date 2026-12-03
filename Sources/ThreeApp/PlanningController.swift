@@ -118,10 +118,11 @@ final class PlanningController {
     /// Whether a scheduled check could do anything, from cached state only: admit today's run, recover a
     /// running one, or claim today's notice. Over-approximates; `refresh` keeps the cache current.
     private func scheduledWorkPossible(at now: Date) -> Bool {
-        if settings.enabled { return true }
-        guard let lastRun else { return false }
+        guard let lastRun else { return settings.enabled }
         if lastRun.status == .running { return true }
-        return lastRun.day == DayKey(now) && lastRun.status != .skipped && lastRun.notifiedAt == nil
+        // A day admits one scheduled run, so once today's has run only its notice can be left to deliver.
+        if lastRun.day != DayKey(now) { return settings.enabled }
+        return lastRun.status != .skipped && lastRun.notifiedAt == nil
     }
 
     func cancel() {

@@ -148,9 +148,15 @@ struct InstalledApp {
 struct ChromeLink: Equatable {
     enum Action: Equatable { case setUp, remove, none }
 
+    static var chromeIsRunning: Bool {
+        !NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").isEmpty
+    }
+
     let value: String
     let detail: String?
     let action: Action
+    /// At least one profile can block. "Chrome isn't open" also offers Remove, so the action alone doesn't say this.
+    let isConnected: Bool
 
     init(manifest: ChromeSetup.ManifestStatus, launcher: String, browsers: [BrowserConnection], chromeRunning: Bool, now: Date) {
         let live = browsers.filter { $0.isLive(at: now) }
@@ -162,7 +168,7 @@ struct ChromeLink: Equatable {
             let broken = live.count - working.count
             self.init("Connected in \(profiles(working.count))",
                       broken > 0 ? "\(profiles(broken)) can't block yet. Check the extension in chrome://extensions." : nil,
-                      .remove)
+                      .remove, connected: true)
         } else if !live.isEmpty {
             if live.contains(where: { $0.extensionVersion != ChromeExtension.version }) {
                 self.init("Extension needs an update",
@@ -184,10 +190,11 @@ struct ChromeLink: Equatable {
         }
     }
 
-    private init(_ value: String, _ detail: String?, _ action: Action) {
+    private init(_ value: String, _ detail: String?, _ action: Action, connected: Bool = false) {
         self.value = value
         self.detail = detail
         self.action = action
+        isConnected = connected
     }
 }
 

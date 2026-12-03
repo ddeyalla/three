@@ -84,14 +84,17 @@ extension Store {
         }
     }
 
-    /// Every tag with its time, most recently worked first; tags never worked on come last, by name.
+    /// Every tag with its time, most recently worked first; tags never worked on come last, by name. Settles an
+    /// expired pause first, so a forgotten pause counts only up to its limit.
     public func tagSummaries(includeArchived: Bool = false, now: Date = Date()) throws -> [TagSummary] {
-        try db.read { db in try tagSummaries(includeArchived: includeArchived, now: now, db) }
+        try settleExpiredPause(now: now)
+        return try db.read { db in try tagSummaries(includeArchived: includeArchived, now: now, db) }
     }
 
     /// `tagSummaries(includeArchived:now:)` read off the caller's thread, interrupted if the calling task is cancelled.
     public func loadTagSummaries(includeArchived: Bool = false, now: Date = Date()) async throws -> [TagSummary] {
-        try await db.read { db in try self.tagSummaries(includeArchived: includeArchived, now: now, db) }
+        try await settleExpiredPauseInBackground(now: now)
+        return try await db.read { db in try self.tagSummaries(includeArchived: includeArchived, now: now, db) }
     }
 
     private func tagSummaries(includeArchived: Bool, now: Date, _ db: Database) throws -> [TagSummary] {

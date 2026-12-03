@@ -119,6 +119,14 @@ extension Store {
         try write(signalIf: { _ in true }, body)
     }
 
+    /// A write that reads the running timer. A pause past its limit at `now` is ended first, in its own committed
+    /// write, so the body sees rows as the settle left them and a body that throws can't roll the settle back.
+    @discardableResult
+    func write<T>(settlingAt now: Date, _ body: (Database) throws -> T) throws -> T {
+        try settleExpiredPause(now: now)
+        return try write(body)
+    }
+
     /// A write that signals only when `changed` says its result changed something. Writes that run on a timer
     /// (planning claims and notices, day close) use this, so an idle tick doesn't make the app reload.
     @discardableResult
@@ -363,11 +371,13 @@ extension Store {
         try plan.update(db)
     }
 
-    /// `sessionNote` lands on the task's running focus block when this status change ends it.
+    /// `sessionNote` lands on the task's running focus block when this status change ends it. A note with no such
+    /// block to land on is refused, with nothing changed, rather than dropped.
     public func updateTask(_ id: String, title: String? = nil, category: String? = nil,
                            blockMinutes: Int? = nil, status: TaskStatus? = nil, notes: String? = nil,
                            sessionNote: String? = nil) throws {
-        try write { db in
+        let now = Date()
+        try write(settlingAt: now) { db in
             var t = try editableTask(id, db)
             if let title {
                 let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -387,7 +397,7 @@ extension Store {
                 guard status != .carried else {
                     throw ThreeError.invalid("Carry the task to a later day instead of setting it to carried.")
                 }
-                if status == .active, try runningSession(db, settlingAt: Date())?.taskId != id {
+                if status == .active, try runningSession(db)?.taskId != id {
                     throw ThreeError.invalid("Start focus to activate a task.")
                 }
                 if let planId = t.dayPlanId, !t.status.countsTowardPlan, status.countsTowardPlan {
@@ -397,14 +407,16 @@ extension Store {
                 if status.isOpen { try clearDismissal(id, db) }
             }
             if let notes { t.notes = notes }
-            t.updatedAt = Date()
+            t.updatedAt = now
             try t.update(db)
             if let status { try setDone(id, status == .done, at: t.updatedAt, db) }
             // A closed task can't keep a timer running: done ends its block as done, otherwise as stopped.
-            if let status, !status.isOpen, var s = try runningSession(db, settlingAt: Date()), s.taskId == id {
+            if let status, !status.isOpen, var s = try runningSession(db), s.taskId == id {
                 if status == .done { s.outcome = .done }
                 if let sessionNote, !sessionNote.isEmpty { s.note = sessionNote }
-                try end(&s, reason: status == .done ? .completed : .stopped, at: Date(), db)
+                try end(&s, reason: status == .done ? .completed : .stopped, at: now, db)
+            } else if let sessionNote, !sessionNote.isEmpty {
+                throw ThreeError.invalid("This task has no running block for the note. Leave out the note to change only its status.")
             }
         }
     }
@@ -425,15 +437,16 @@ extension Store {
     }
 
     public func removeTask(_ id: String) throws {
-        try write { db in
+        let now = Date()
+        try write(settlingAt: now) { db in
             var t = try editableTask(id, db)
             guard t.status != .carried else {
                 throw ThreeError.invalid("That task already moved to another day.")
             }
             let worked = try Session.filter(Column("taskId") == id).fetchCount(db) > 0
-            if var s = try runningSession(db, settlingAt: Date()), s.taskId == id { try end(&s, reason: .stopped, at: Date(), db) }
-            if worked { t.status = .dropped } else { t.deletedAt = Date() }
-            t.updatedAt = Date()
+            if var s = try runningSession(db), s.taskId == id { try end(&s, reason: .stopped, at: now, db) }
+            if worked { t.status = .dropped } else { t.deletedAt = now }
+            t.updatedAt = now
             try t.update(db)
         }
     }
@@ -441,17 +454,11 @@ extension Store {
     // MARK: Timer
 
     /// The running timer, if any. Every "what is running" read goes through here, so the rule for which session
-    /// counts as running lives in one place. A read sees the database as the last settle left it: public read
-    /// entry points call `settleExpiredPause(now:)` first, so a pause past its limit has already ended.
+    /// counts as running lives in one place. It sees the database as the last settle left it: public reads call
+    /// `settleExpiredPause(now:)` first, and writes use `write(settlingAt:)` or settle before reading anything else
+    /// in their own transaction (day close, recovery), so a pause past its limit has ended.
     func runningSession(_ db: Database) throws -> Session? {
         try Session.filter(Column("endedAt") == nil).fetchOne(db)
-    }
-
-    /// The running timer, for a write: a pause past its limit at `now` is ended first, in the same transaction,
-    /// so no write ever extends, resumes or blocks on a session that has already ended.
-    func runningSession(_ db: Database, settlingAt now: Date) throws -> Session? {
-        try settleExpiredPause(db, now: now)
-        return try runningSession(db)
     }
 
     /// Ends a pause past its limit the way `stop` ends a session: stopped, no reflection, an active task left
@@ -516,12 +523,12 @@ extension Store {
     /// A running break is ended first; a running focus session is an error.
     @discardableResult
     public func startFocus(taskId: String? = nil, minutes: Int? = nil, now: Date = Date()) throws -> Session {
-        try write { try startFocus(taskId: taskId, minutes: minutes, now: now, $0) }
+        try write(settlingAt: now) { try startFocus(taskId: taskId, minutes: minutes, now: now, $0) }
     }
 
     @discardableResult
     private func startFocus(taskId: String?, minutes: Int? = nil, now: Date, _ db: Database) throws -> Session {
-        if var running = try runningSession(db, settlingAt: now) {
+        if var running = try runningSession(db) {
             guard running.kind == .break else { throw ThreeError.alreadyRunning }
             try end(&running, reason: .completed, at: now, db)
         }
@@ -563,7 +570,7 @@ extension Store {
     /// the same copy. The destination is resolved in the same transaction as the carry.
     @discardableResult
     public func carry(_ id: String, to destination: CarryDestination, now: Date = Date()) throws -> FocusTask {
-        try write { db in
+        try write(settlingAt: now) { db in
             if let decision = try CarryDecision.fetchOne(db, key: id) {
                 guard decision.decision == .accepted, let copyId = decision.copyTaskId,
                       let copy = try FocusTask.fetchOne(db, key: copyId) else {
@@ -620,15 +627,15 @@ extension Store {
             s.kind == .break && !s.isPaused && s.remaining(at: now) <= 0 ? s : nil
         }
         guard due != nil else { return }
-        try write { db in
-            guard var s = try runningSession(db, settlingAt: now), s.kind == .break, !s.isPaused, s.remaining(at: now) <= 0 else { return }
+        try write(settlingAt: now) { db in
+            guard var s = try runningSession(db), s.kind == .break, !s.isPaused, s.remaining(at: now) <= 0 else { return }
             try end(&s, reason: .completed, at: min(now, s.plannedEnd), db)
         }
     }
 
     public func pause(expectedSessionID: String? = nil, now: Date = Date()) throws {
-        try write { db in
-            guard var s = try runningSession(db, settlingAt: now) else { throw ThreeError.noRunningSession }
+        try write(settlingAt: now) { db in
+            guard var s = try runningSession(db) else { throw ThreeError.noRunningSession }
             if let expectedSessionID, s.id != expectedSessionID {
                 throw ThreeError.invalid("This timer changed. Use the current session's controls.")
             }
@@ -640,8 +647,8 @@ extension Store {
     }
 
     public func resume(expectedSessionID: String? = nil, now: Date = Date()) throws {
-        try write { db in
-            guard var s = try runningSession(db, settlingAt: now) else { throw ThreeError.noRunningSession }
+        try write(settlingAt: now) { db in
+            guard var s = try runningSession(db) else { throw ThreeError.noRunningSession }
             if let expectedSessionID, s.id != expectedSessionID {
                 throw ThreeError.invalid("This timer changed. Use the current session's controls.")
             }
@@ -655,8 +662,8 @@ extension Store {
 
     public func extend(minutes: Int, expectedSession: Session? = nil, now: Date = Date()) throws {
         guard (1...480).contains(minutes) else { throw ThreeError.invalid("Add 1 to 480 minutes.") }
-        try write { db in
-            guard var s = try runningSession(db, settlingAt: now) else { throw ThreeError.noRunningSession }
+        try write(settlingAt: now) { db in
+            guard var s = try runningSession(db) else { throw ThreeError.noRunningSession }
             try trackRecoverySession(s, at: now, db)
             if let expectedSession, !ReflectionPrompt(session: expectedSession, openedAt: now).matches(s) {
                 throw ThreeError.invalid("This focus block changed. Open its reflection again.")
@@ -671,8 +678,8 @@ extension Store {
 
     /// Ends whatever is running without a reflection.
     public func stop(now: Date = Date()) throws {
-        try write { db in
-            guard var s = try runningSession(db, settlingAt: now) else { throw ThreeError.noRunningSession }
+        try write(settlingAt: now) { db in
+            guard var s = try runningSession(db) else { throw ThreeError.noRunningSession }
             try end(&s, reason: .stopped, at: now, db)
             try leaveTaskPartial(s, at: now, db)
         }
@@ -683,8 +690,8 @@ extension Store {
     public func finishFocus(outcome: Outcome, rating: FocusRating, note: String?, markTaskDone: Bool,
                             expectedSession: Session? = nil, then ending: FocusEnding = .stop,
                             breakMinutes: Int? = nil, now: Date = Date()) throws {
-        try write { db in
-            guard var s = try runningSession(db, settlingAt: now), s.kind == .focus else { throw ThreeError.noRunningSession }
+        try write(settlingAt: now) { db in
+            guard var s = try runningSession(db), s.kind == .focus else { throw ThreeError.noRunningSession }
             if let expectedSession, !ReflectionPrompt(session: expectedSession, openedAt: now).matches(s) {
                 throw ThreeError.invalid("This focus block changed. Open its reflection again.")
             }
@@ -740,14 +747,14 @@ extension Store {
 
     @discardableResult
     public func startBreak(minutes: Int? = nil, now: Date = Date()) throws -> Session {
-        try write { try startBreak(minutes: minutes, now: now, $0) }
+        try write(settlingAt: now) { try startBreak(minutes: minutes, now: now, $0) }
     }
 
     @discardableResult
     private func startBreak(minutes: Int?, now: Date, _ db: Database) throws -> Session {
         let planned = try minutes ?? suggestedBreakMinutes(now: now, db)
         guard (1...120).contains(planned) else { throw ThreeError.invalid("Breaks are 1 to 120 minutes.") }
-        if var running = try runningSession(db, settlingAt: now) {
+        if var running = try runningSession(db) {
             guard running.kind == .break else { throw ThreeError.alreadyRunning }
             try end(&running, reason: .stopped, at: now, db)
         }

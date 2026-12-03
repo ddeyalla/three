@@ -153,9 +153,14 @@ private func storedPreferenceCount(_ store: Store) throws -> Int {
     #expect(throws: (any Error).self) { try store.planningSettings() }
     #expect(throws: (any Error).self) { try store.dayCloseSettings() }
     // Saving replaces the unreadable value under the same key.
-    try store.updatePreferences { $0 = Preferences() }
+    var timer = Preferences()
+    timer.defaultBlockMinutes = 30
+    try store.updatePreferences { $0 = timer }
     try store.setPlanningSettings(PlanningSettings())
     try store.setDayCloseSettings(DayCloseSettings())
+    let raw = try store.db.read { try String.fetchAll($0, sql: "SELECT value FROM preference WHERE key IN ('timer', 'planning', 'dayClose')") }
+    #expect(raw.count == 3 && !raw.contains("not json"))
+    #expect(try store.preferences() == timer)
     #expect(try store.planningSettings() == PlanningSettings())
     #expect(try store.dayCloseSettings() == DayCloseSettings())
 }
