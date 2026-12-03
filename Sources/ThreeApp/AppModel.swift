@@ -150,6 +150,7 @@ final class AppModel {
         systemObservers.forEach { NotificationCenter.default.removeObserver($0) }
         systemObservers = []
         blocker.stop()
+        if runsSystemEffects { reflections.panel.hide() }
     }
 
     var hasRecoveryNotice: Bool { !recovery.reviews.isEmpty || recovery.error != nil }

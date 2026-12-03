@@ -61,7 +61,7 @@ private struct DayReview: View {
                 Button("Previous Closed Day", systemImage: "chevron.left") { step(to: neighbours?.previous) }
                     .labelStyle(.iconOnly)
                     .disabled(neighbours?.previous == nil)
-                Text(historyDayTitle(day, full: true))
+                Text(Format.historyDay(day, full: true))
                     .font(Typo.focus)
                     .monospacedDigit()
                 Button("Next Closed Day", systemImage: "chevron.right") { step(to: neighbours?.next) }

@@ -82,7 +82,7 @@ private struct TimerSettings: View {
     private func stepper(_ title: String, _ value: Int, _ range: ClosedRange<Int>, step: Int,
                          _ set: @escaping (inout Preferences, Int) -> Void) -> some View {
         LabeledContent(title) {
-            HStack(spacing: 8) {
+            HStack(spacing: Space.sm) {
                 Text("\(value) min").monospacedDigit()
                 Stepper(title, value: Binding(get: { value }, set: { new in
                     model.perform { try model.store.updatePreferences { set(&$0, new) } }

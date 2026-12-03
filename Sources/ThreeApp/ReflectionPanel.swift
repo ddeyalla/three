@@ -12,33 +12,20 @@ final class ReflectionPanelController {
     func show(_ presentation: ReflectionPresentation, takeFocus: Bool) {
         let panel = self.panel ?? makePanel()
         self.panel = panel
-        let host = NSHostingView(rootView: content(presentation))
-        // Clip to the glass shape so no square corners or shadow show around it.
-        host.wantsLayer = true
-        host.layer?.cornerRadius = Radius.panel
-        host.layer?.cornerCurve = .continuous
-        host.layer?.masksToBounds = true
-        panel.contentView = host
+        panel.contentView = GlassPanel.host(content(presentation))
         panel.setContentSize(panel.contentView!.fittingSize)
         // Centred over the main window when it's on screen, else the middle of the screen.
         let main = NSApp.windows.first { $0.title == "Three" && $0.isVisible && !$0.isMiniaturized && $0.isOnActiveSpace }
         guard let area = main?.frame ?? NSScreen.main?.visibleFrame else { return }
         let size = panel.frame.size
         let target = NSPoint(x: area.midX - size.width / 2, y: area.midY - size.height / 2)
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        panel.setFrameOrigin(NSPoint(x: target.x, y: target.y - (reduceMotion ? 0 : 10)))
-        panel.alphaValue = 0
-        if takeFocus {
-            panel.makeKeyAndOrderFront(nil)
-        } else {
-            // An automatic prompt must not take keystrokes from another app.
-            panel.orderFrontRegardless()
-        }
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.24
-            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1)
-            panel.animator().alphaValue = 1
-            panel.animator().setFrameOrigin(target)
+        GlassPanel.rise(panel, to: target) {
+            if takeFocus {
+                panel.makeKeyAndOrderFront(nil)
+            } else {
+                // An automatic prompt must not take keystrokes from another app.
+                panel.orderFrontRegardless()
+            }
         }
     }
 
@@ -51,22 +38,10 @@ final class ReflectionPanelController {
     }
 
     private func makePanel() -> NSPanel {
-        let panel = KeyablePanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
-                                 backing: .buffered, defer: false)
-        panel.level = .floating
-        panel.title = "Reflection"
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.isMovableByWindowBackground = true
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        panel.hidesOnDeactivate = false
+        let panel = KeyablePanel()
+        GlassPanel.configure(panel, title: "Reflection")
         return panel
     }
-}
-
-class KeyablePanel: NSPanel {
-    override var canBecomeKey: Bool { true }
 }
 
 struct ReflectionView: View {

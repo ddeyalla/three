@@ -115,11 +115,7 @@ final class BlockOverlayController: NSObject, NSWindowDelegate {
         let wasVisible = panel.isVisible
         self.subject = subject
         self.mode = mode
-        let host = NSHostingView(rootView: content(subject, mode, self))
-        host.wantsLayer = true
-        host.layer?.cornerRadius = Radius.panel
-        host.layer?.cornerCurve = .continuous
-        host.layer?.masksToBounds = true
+        let host = GlassPanel.host(content(subject, mode, self))
         panel.contentView = host
         let size = host.fittingSize
         if wasVisible {
@@ -129,15 +125,7 @@ final class BlockOverlayController: NSObject, NSWindowDelegate {
             let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
             guard let area = screen?.visibleFrame else { return }
             let target = NSPoint(x: area.midX - size.width / 2, y: area.midY - size.height / 2 + area.height / 8)
-            let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-            panel.setFrame(NSRect(origin: NSPoint(x: target.x, y: target.y - (reduceMotion ? 0 : 10)), size: size), display: false)
-            panel.alphaValue = 0
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.24
-                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1)
-                panel.animator().alphaValue = 1
-                panel.animator().setFrameOrigin(target)
-            }
+            GlassPanel.rise(panel, to: target, size: size)
         }
         // The person just tried to open this app, or chose Unblock, so the keyboard belongs here. A nonactivating key
         // panel hears no keys until Three asks to be active; the main window stays behind the app in front.
@@ -162,15 +150,8 @@ final class BlockOverlayController: NSObject, NSWindowDelegate {
     }
 
     private func makePanel() -> OverlayPanel {
-        let panel = OverlayPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.level = .floating
-        panel.title = "Blocked"
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.isMovableByWindowBackground = true
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        panel.hidesOnDeactivate = false
+        let panel = OverlayPanel()
+        GlassPanel.configure(panel, title: "Blocked")
         panel.delegate = self
         panel.onCancel = { [weak self] in self?.backToWork() }
         return panel

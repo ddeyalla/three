@@ -155,7 +155,7 @@ struct HistoryView: View {
                         } label: {
                             VStack(alignment: .leading, spacing: Space.xs) {
                                 HStack {
-                                    Text(historyDayTitle(day.day)).font(Typo.body)
+                                    Text(Format.historyDay(day.day)).font(Typo.body)
                                     Spacer(minLength: Space.sm)
                                     Text(Format.duration(day.totals.focusSeconds))
                                         .font(Typo.body)
@@ -283,7 +283,7 @@ private struct HistoryDayDetail: View {
         VStack(alignment: .leading, spacing: Space.xl) {
             VStack(alignment: .leading, spacing: Space.sm) {
                 HStack {
-                    Text(historyDayTitle(day.day, full: true))
+                    Text(Format.historyDay(day.day, full: true))
                         .font(Typo.focus)
                     Spacer()
                     if closed {
@@ -454,16 +454,4 @@ private struct HistorySessionDetail: View {
         case nil: "Focus rating unavailable"
         }
     }
-}
-
-func historyDayTitle(_ day: DayKey, full: Bool = false) -> String {
-    let formatter = DateFormatter()
-    formatter.calendar = Calendar(identifier: .gregorian)
-    formatter.locale = Locale(identifier: "en_US_POSIX")
-    formatter.timeZone = TimeZone(secondsFromGMT: 0)
-    formatter.dateFormat = "yyyy-MM-dd"
-    let date = formatter.date(from: day.rawValue)!
-    formatter.locale = .current
-    formatter.setLocalizedDateFormatFromTemplate(full ? "EEEE MMMM d yyyy" : "EEE d")
-    return formatter.string(from: date)
 }
