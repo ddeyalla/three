@@ -265,6 +265,14 @@ def run(binary, scratch):
         rpc.call("set_task_status", {"id": dropped, "status": "todo"}, error="too_many_tasks")
         rpc.call("plan_day", {"date": future_date, "tasks": [task(str(i)) for i in range(6)]}, error="invalid_input")
         assert len(rpc.call("get_day", {"date": future_date})["tasks"]) == 6
+        kept_date = (datetime.date.today() + datetime.timedelta(days=4)).isoformat()
+        kept = rpc.call("plan_day", {"date": kept_date, "tasks": [task(f"Kept {i}") for i in range(3)]})["day"]["tasks"]
+        for row in kept:
+            rpc.call("set_task_status", {"id": row["task"]["id"], "status": "done"})
+        full = rpc.call("plan_day", {"date": kept_date, "tasks": [task(f"New {i}") for i in range(3)]}, error="too_many_tasks")
+        assert "keeps 3 tasks" in full["message"] and "at most 2" in full["message"], full
+        assert [row["task"]["title"] for row in rpc.call("get_day", {"date": kept_date})["tasks"]] == ["Kept 0", "Kept 1", "Kept 2"]
+        assert len(rpc.call("plan_day", {"date": kept_date, "tasks": [task("New 0"), task("New 1")]})["day"]["tasks"]) == 5
         with sqlite3.connect(db) as connection:
             connection.execute("UPDATE dayPlan SET status = 'closed' WHERE day = ?", (future_date,))
         rpc.call("commit_day", {"date": future_date}, error="invalid_input")

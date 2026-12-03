@@ -211,7 +211,7 @@ private struct ThreeMCP: Sendable {
             return try perform(tool, MCPArguments(values: arguments))
         } catch let error as ThreeError {
             let code: String = switch error {
-            case .tooManyTasks: "too_many_tasks"
+            case .tooManyTasks, .replanFull: "too_many_tasks"
             case .noSuchTask: "no_such_task"
             case .noSuchCategory: "no_such_category"
             case .noRunningSession: "no_running_session"

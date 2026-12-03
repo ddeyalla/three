@@ -138,12 +138,26 @@ extension Store {
         throw ThreeError.noSuchCategory(nameOrId)
     }
 
+    /// The day's live plan, created as a draft when there is none. `day` is unique, so a soft-deleted plan
+    /// (legacy or hand-edited databases only) is revived in place as a fresh, empty draft: its tasks stay
+    /// deleted with it, and its stale commitment goes, so the next commit records this plan's own. A day that
+    /// was closed keeps its frozen summary and stays closed.
     func planRow(_ day: DayKey, source: Source, _ db: Database) throws -> DayPlan {
-        if let p = try DayPlan.filter(Column("day") == day && Column("deletedAt") == nil).fetchOne(db) { return p }
+        let existing = try DayPlan.filter(Column("day") == day).fetchOne(db)
+        if let existing, existing.deletedAt == nil { return existing }
         let now = Date()
-        let p = DayPlan(id: UUID().uuidString, day: day, status: .draft, source: source,
+        let p = DayPlan(id: existing?.id ?? UUID().uuidString, day: day, status: .draft, source: source,
                         createdAt: now, committedAt: nil, updatedAt: now, deletedAt: nil)
-        try p.insert(db)
+        guard let deleted = existing?.deletedAt else {
+            try p.insert(db)
+            return p
+        }
+        if try String.fetchOne(db, sql: "SELECT planId FROM dayClose WHERE day = ?", arguments: [day]) != nil {
+            throw ThreeError.invalid("A closed day cannot be changed.")
+        }
+        try db.execute(sql: "UPDATE task SET deletedAt = ? WHERE dayPlanId = ? AND deletedAt IS NULL", arguments: [deleted, p.id])
+        try db.execute(sql: "DELETE FROM planCommitment WHERE planId = ?", arguments: [p.id])
+        try p.update(db)
         return p
     }
 
@@ -265,12 +279,20 @@ extension Store {
                 throw ThreeError.invalid("A draft cannot replace a committed plan. Replan explicitly with commit=true.")
             }
             let worked = Set(try String.fetchAll(db, sql: "SELECT DISTINCT taskId FROM session WHERE taskId IS NOT NULL"))
-            for var t in try liveTasks(plan.id, db)
-            where t.status == .todo && !worked.contains(t.id) && t.carriedFromTaskId == nil {
+            var kept = 0
+            for var t in try liveTasks(plan.id, db) {
+                guard t.status == .todo && !worked.contains(t.id) && t.carriedFromTaskId == nil else {
+                    if t.status.countsTowardPlan { kept += 1 }
+                    continue
+                }
                 t.deletedAt = Date(); t.updatedAt = Date()
                 try t.update(db)
             }
-            for new in tasks { _ = try insertTask(new, plan: plan, source: source, db) }
+            for new in tasks {
+                // Same check, same moment as before; only the message says the kept work is what fills the day.
+                do { _ = try insertTask(new, plan: plan, source: source, db) }
+                catch ThreeError.tooManyTasks where kept > 0 { throw ThreeError.replanFull(kept: kept) }
+            }
             plan.source = source
             plan.updatedAt = Date()
             if commit {
@@ -327,6 +349,7 @@ extension Store {
                     try checkCap(liveTasks(planId, db))
                 }
                 t.status = status
+                if status.isOpen { try clearDismissal(id, db) }
             }
             if let notes { t.notes = notes }
             t.updatedAt = Date()

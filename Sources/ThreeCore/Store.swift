@@ -3,6 +3,8 @@ import GRDB
 
 public enum ThreeError: LocalizedError, Equatable {
     case tooManyTasks
+    /// A replan would pass the cap because the tasks it keeps already use `kept` slots.
+    case replanFull(kept: Int)
     case noSuchTask(String)
     case noSuchCategory(String)
     case noRunningSession
@@ -13,6 +15,10 @@ public enum ThreeError: LocalizedError, Equatable {
     public var errorDescription: String? {
         switch self {
         case .tooManyTasks: "A day holds at most \(Rules.maxTasks) tasks. Drop one first."
+        case .replanFull(let kept):
+            "A day holds at most \(Rules.maxTasks) tasks, and this replan keeps \(kept) \(kept == 1 ? "task" : "tasks") that "
+                + "\(kept == 1 ? "was" : "were") worked on, finished or carried in. "
+                + (kept < Rules.maxTasks ? "Plan at most \(Rules.maxTasks - kept) new ones." : "Drop one before adding more.")
         case .noSuchTask(let id): "No task matches \"\(id)\"."
         case .noSuchCategory(let name): "No category named \"\(name)\"."
         case .noRunningSession: "Nothing is running."

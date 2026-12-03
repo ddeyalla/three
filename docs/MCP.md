@@ -66,7 +66,7 @@ A `?` marks an optional field. All other fields are required unless a row says o
 | `move_task` | `id`, `index` | `{ok:true}`. Zero-based integer index at least zero. Larger indices append. |
 | `set_task_status` | `id`, `status`, `note?` | `{ok:true}`. Status is `todo`, `done`, `partial`, or `dropped`. `carried` is refused: use `carry_task`, which marks the original carried and creates its copy. `note` replaces task notes. Active status requires `start_focus`. |
 | `carry_task` | `id`, optional `date` | Accepts unfinished work onto a later date, defaulting to the original plan's next day. Preserves metadata, steps, tags and lineage. Marks the original `carried` without moving its sessions. Closed sources are allowed. Repeats return the same copy, and are refused once that copy was removed. Refuses running or reflection-pending sources and full or closed destinations. |
-| `dismiss_carry` | `id` | Durably dismisses unfinished planned work, including a closed source. Creates no task. Repeats return the original decision; prior acceptance conflicts. |
+| `dismiss_carry` | `id` | Durably dismisses unfinished planned work, including a closed source. Creates no task. Repeats return the original decision; prior acceptance conflicts. Reopening the task with `schedule_task` or `set_task_status` clears the dismissal, so it can be carried again. |
 | `get_day_close` | `date` | Frozen close summary, or null if none was recorded. Includes original task outcomes, prospective commitment evidence, focus seconds and recorded break decisions. Read-only. |
 | `close_day` | `date` | Attempts eligible closure. Returns the saved summary, deferral reason or ineligibility reason. Active focus, reflection and recovery defer closure. No forced close or implicit carry. |
 | `schedule_task` | `id`, `date` | `{ok:true}`. Moves a task. Also accepts `date=inbox`. Does not copy it. |
@@ -127,7 +127,7 @@ Tool failures return `isError=true` with one text item containing `{code,message
 | Code | Meaning |
 |---|---|
 | `invalid_input` | A field has the wrong type or value, a required field is missing, an unknown field is present, or a lifecycle guard refuses the change. |
-| `too_many_tasks` | The write would exceed five counted tasks. |
+| `too_many_tasks` | The write would exceed five counted tasks. When a `plan_day` replan fails because the tasks it keeps already use slots, the message says how many it keeps and how many new tasks still fit. |
 | `no_such_task` | The exact task ID is missing or deleted. |
 | `no_such_category` | The category does not exist. |
 | `no_running_session` | The timer operation has no applicable running session. |

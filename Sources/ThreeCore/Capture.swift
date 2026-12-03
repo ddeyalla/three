@@ -64,7 +64,10 @@ extension Store {
                 t.position = (destination.map(\.position).max() ?? -1) + 1
             }
             if t.status == .carried { throw ThreeError.invalid("That task already moved to another day.") }
-            if t.status == .dropped { t.status = .todo }
+            if t.status == .dropped {
+                t.status = .todo
+                try clearDismissal(id, db)
+            }
             t.updatedAt = Date()
             try t.update(db)
         }

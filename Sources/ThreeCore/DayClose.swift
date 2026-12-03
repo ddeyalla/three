@@ -321,6 +321,13 @@ extension Store {
         return (task, plan)
     }
 
+    /// Reopened work is undecided again, so Carry-over can offer it. An accepted decision stays: its source is
+    /// carried and can't reopen.
+    func clearDismissal(_ taskId: String, _ db: Database) throws {
+        try db.execute(sql: "DELETE FROM carryDecision WHERE sourceTaskId = ? AND decision = ?",
+                       arguments: [taskId, CarryDisposition.dismissed])
+    }
+
     @discardableResult
     public func dismissCarry(_ id: String, now: Date = Date()) throws -> CarryDecision {
         try write { db in
