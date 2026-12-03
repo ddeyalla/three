@@ -60,6 +60,9 @@ final class HostLoop {
             let policy = try store.blockPolicy(now: now, calendar: .current)
             let state = BrowserState(policy)
             if state != sent || now >= sentAt.addingTimeInterval(NativeMessaging.heartbeat) {
+                if state != sent, state.omittedRules > 0 {
+                    hostLog("sending the oldest \(state.rules.count) site rules; \(state.omittedRules) more don't fit one Chrome message")
+                }
                 write(try state.frame(validUntil: now.addingTimeInterval(NativeMessaging.lease)))
                 sent = state
                 sentAt = now

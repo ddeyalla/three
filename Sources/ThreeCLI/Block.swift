@@ -215,6 +215,10 @@ func printBlockStatus(_ status: BlockStatus) {
     if !sites.isEmpty { print("Sites   \(list(sites))") }
     if !apps.isEmpty { print("Apps    \(list(apps))") }
     if !status.windows.isEmpty { print("Hours   \(hoursLines(status.windows).joined(separator: " · "))") }
+    let browser = BrowserState(p)
+    if browser.omittedRules > 0 {
+        print("Chrome  gets only the oldest \(browser.rules.count) sites in force; \(browser.omittedRules) more don't fit one message. Remove some in the app.")
+    }
     let live = status.liveBrowsers(at: now)
     if live.isEmpty {
         print("Chrome  not connected. Set it up: three block connect-chrome")
