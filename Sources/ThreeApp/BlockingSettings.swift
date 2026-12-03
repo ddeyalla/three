@@ -61,12 +61,12 @@ struct BlockingSettings: View {
             Text("Chrome will stop blocking sites until you set it up again.")
         }
         .onAppear(perform: claimChromeSetup)
-        .onChange(of: model.chromeSetupRequested) { claimChromeSetup() }
+        .onChange(of: model.navigation.chromeSetupRequested) { claimChromeSetup() }
     }
 
     private func claimChromeSetup() {
-        guard model.chromeSetupRequested else { return }
-        model.chromeSetupRequested = false
+        guard model.navigation.chromeSetupRequested else { return }
+        model.navigation.chromeSetupRequested = false
         settingUpChrome = true
     }
 

@@ -83,7 +83,7 @@ struct ThreeApp: App {
             CommandMenu("Go") {
                 ForEach(Array(Destination.ordered.enumerated()), id: \.element) { index, destination in
                     if index == 3 { Divider() }
-                    Button(destination.title) { model.destination = destination }
+                    Button(destination.title) { model.navigation.destination = destination }
                         .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")))
                 }
                 Divider()

@@ -34,30 +34,21 @@ final class AppModel {
     private(set) var liveTags: [Tag] = []
     private(set) var deferredReflections: [DeferredReflection] = []
     private(set) var dayCloses: [DayCloseSummary] = []
-    /// The day shown in the Review sheet's Day section. Setting a day opens the sheet there;
-    /// nil shows the most recent closed day.
+    let navigation: NavigationState
     var reviewingDay: DayKey? {
-        didSet { if reviewingDay != nil { reviewSection = .day } }
+        get { navigation.reviewingDay }
+        set { navigation.reviewingDay = newValue }
     }
-    /// The Review sheet (Day · History · Trends) is open on this section; nil when closed.
-    var reviewSection: ReviewSection?
-    var reviewingRecovery = false
+    var reviewSection: ReviewSection? { navigation.reviewSection }
+    var reviewingRecovery: Bool {
+        get { navigation.reviewingRecovery }
+        set { navigation.reviewingRecovery = newValue }
+    }
     let reflections: ReflectionCoordinator
     var reflectionPresentation: ReflectionPresentation? { reflections.presentation }
-    var destination: Destination = .today
-    /// The card opened in place in Inbox, Upcoming or Done, or the tag opened in Tags.
-    var expandedTaskId: String?
-    /// Bumped by `requestQuickAdd` when the list on screen stays; its field claims the pending request.
-    /// A list that appears instead claims `quickAddPending` on appear.
-    var quickAddRequest = 0
-    var quickAddPending = false
     let blocker: BlockingCoordinator
     /// The blocker as this Mac enforces it, re-read on every change, at the policy's next change and every few seconds.
     var blocking: BlockingState { blocker.state }
-    /// The Settings tab to show, so Blocking Settings… can open it there.
-    var settingsTab: SettingsTab = .timer
-    /// Set by the menu bar's Set Up Chrome…; the Blocking tab claims it and opens the setup sheet.
-    var chromeSetupRequested = false
 
     @ObservationIgnored private var signalToken: Int32 = 0
     @ObservationIgnored private var ticker: Timer?
@@ -76,6 +67,7 @@ final class AppModel {
          notifications: TimerNotificationDelivery = .system, runsSystemEffects: Bool = true) {
         var loadedRevision: Int64 = 0
         self.clock = clock
+        navigation = NavigationState(open: ProcessInfo.processInfo.environment["THREE_OPEN"])
         notifier = TimerNotificationScheduler(delivery: notifications)
         self.runsSystemEffects = runsSystemEffects
         let date = clock().date
@@ -120,12 +112,6 @@ final class AppModel {
                                           dismiss: { [weak self] in self?.closeReflection() })
                 .environment(self))
         }
-        // THREE_OPEN=inbox|upcoming|done|tags opens on that view, and day|history|trends opens
-        // the Review sheet there, for screenshots and scripts. Anything else stays on Today.
-        if let open = ProcessInfo.processInfo.environment["THREE_OPEN"] {
-            if let d = Destination(rawValue: open) { destination = d }
-            reviewSection = ReviewSection(rawValue: open)
-        }
         recovery.didChange = { [weak self] affectedIDs in
             guard let self else { return }
             var ids = affectedIDs
@@ -168,20 +154,11 @@ final class AppModel {
 
     var hasRecoveryNotice: Bool { !recovery.reviews.isEmpty || recovery.error != nil }
 
-    func reviewRecovery() {
-        closeReview()
-        reviewingRecovery = true
-    }
+    func reviewRecovery() { navigation.reviewRecovery() }
 
-    /// Opens the Review sheet on a section. The Day section starts on the most recent closed day.
-    func openReview(_ section: ReviewSection) {
-        reviewSection = section
-    }
+    func openReview(_ section: ReviewSection) { navigation.openReview(section) }
 
-    func closeReview() {
-        reviewSection = nil
-        reviewingDay = nil
-    }
+    func closeReview() { navigation.closeReview() }
 
     private func invalidateRecovery(_ affectedIDs: Set<String>) {
         guard !affectedIDs.isEmpty else { return }
@@ -467,14 +444,7 @@ final class AppModel {
     /// Puts the cursor in quick add on `preferred`, or in the Inbox when that list can't take another task.
     /// Switching lists leaves the claim to the field that appears, so the outgoing list's field can't take it.
     func requestQuickAdd(on preferred: Destination? = nil) {
-        let shown = destination
-        if let preferred { destination = preferred }
-        if ![.today, .inbox, .upcoming].contains(destination)
-            || (destination == .today && (isTodayClosed || snapshot.activeTaskCount >= Rules.maxTasks)) {
-            destination = .inbox
-        }
-        quickAddPending = true
-        if destination == shown { quickAddRequest += 1 }
+        navigation.requestQuickAdd(on: preferred, todayIsFull: isTodayClosed || snapshot.activeTaskCount >= Rules.maxTasks)
     }
 
     func canMoveTodayTask(_ id: String, by offset: Int) -> Bool {
@@ -492,10 +462,6 @@ final class AppModel {
     func moveTodayTask(_ id: String, toGap gap: Int) {
         guard let index = TodayOrder.destination(of: id, gap: gap, in: todayRows.map(\.id)) else { return }
         perform { try store.moveTask(id, to: index) }
-    }
-
-    func toggleExpanded(_ row: TaskRow) {
-        expandedTaskId = expandedTaskId == row.id ? nil : row.id
     }
 
     /// The day a task is planned for, or nil for the inbox.
@@ -529,69 +495,6 @@ final class AppModel {
         let today = snapshot.day
         return perform {
             try store.capture(text, defaultDay: defaultDay, categoryID: categoryID, source: .app, today: today)
-        }
-    }
-}
-
-@MainActor @Observable
-final class ReflectionPresentation {
-    enum Content {
-        case live(ReflectionPrompt, task: TaskRow?)
-        case saved(DeferredReflection)
-    }
-
-    var content: Content
-
-    private init(_ content: Content) { self.content = content }
-
-    static func live(_ prompt: ReflectionPrompt, task: TaskRow?) -> ReflectionPresentation {
-        ReflectionPresentation(.live(prompt, task: task))
-    }
-
-    static func saved(_ reflection: DeferredReflection) -> ReflectionPresentation {
-        ReflectionPresentation(.saved(reflection))
-    }
-
-    var session: Session {
-        switch content {
-        case .live(let prompt, _): prompt.session
-        case .saved(let saved): saved.session
-        }
-    }
-
-    var task: TaskRow? {
-        switch content {
-        case .live(_, let task): task
-        case .saved(let saved): saved.task
-        }
-    }
-
-    var isSaved: Bool {
-        if case .saved = content { return true }
-        return false
-    }
-}
-
-/// What the tasks pane shows. History and Trends live in the Review sheet, not here.
-enum Destination: String, Hashable, CaseIterable {
-    case today, inbox, upcoming, done, tags
-
-    var title: String { rawValue.capitalized }
-
-    /// The order of the capsules and the Go menu (⌘1 to ⌘5).
-    static let ordered: [Destination] = [.today, .upcoming, .inbox, .done, .tags]
-}
-
-/// The sections of the Review sheet, in order (⌘6 to ⌘8 in the Go menu).
-enum ReviewSection: String, Hashable, CaseIterable, Identifiable {
-    case day, history, trends
-
-    var id: Self { self }
-    var title: String {
-        switch self {
-        case .day: "Day"
-        case .history: "History"
-        case .trends: "Trends"
         }
     }
 }

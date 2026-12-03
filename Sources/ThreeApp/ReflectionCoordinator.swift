@@ -124,3 +124,42 @@ final class ReflectionCoordinator {
 
     private func blockKey(_ s: Session) -> String { "\(s.id)/\(s.plannedSeconds)/\(s.plannedEnd.timeIntervalSince1970)" }
 }
+
+@MainActor @Observable
+final class ReflectionPresentation {
+    enum Content {
+        case live(ReflectionPrompt, task: TaskRow?)
+        case saved(DeferredReflection)
+    }
+
+    var content: Content
+
+    private init(_ content: Content) { self.content = content }
+
+    static func live(_ prompt: ReflectionPrompt, task: TaskRow?) -> ReflectionPresentation {
+        ReflectionPresentation(.live(prompt, task: task))
+    }
+
+    static func saved(_ reflection: DeferredReflection) -> ReflectionPresentation {
+        ReflectionPresentation(.saved(reflection))
+    }
+
+    var session: Session {
+        switch content {
+        case .live(let prompt, _): prompt.session
+        case .saved(let saved): saved.session
+        }
+    }
+
+    var task: TaskRow? {
+        switch content {
+        case .live(_, let task): task
+        case .saved(let saved): saved.task
+        }
+    }
+
+    var isSaved: Bool {
+        if case .saved = content { return true }
+        return false
+    }
+}

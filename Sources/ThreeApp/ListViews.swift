@@ -62,8 +62,8 @@ struct ListTaskCard: View {
     @State private var editing = false
 
     var body: some View {
-        TaskCard(row: row, selected: model.expandedTaskId == row.id, expanded: model.expandedTaskId == row.id,
-                 onTap: { model.toggleExpanded(row) }, showsMenuButton: false) {
+        TaskCard(row: row, selected: model.navigation.expandedTaskId == row.id, expanded: model.navigation.expandedTaskId == row.id,
+                 onTap: { model.navigation.toggleExpanded(row) }, showsMenuButton: false) {
             HStack(spacing: Space.md) {
                 if hovering, row.task.status.isOpen {
                     let today = model.snapshot.day
@@ -239,11 +239,11 @@ private struct TagCard: View {
     @Environment(AppModel.self) private var model
     let summary: TagSummary
 
-    private var expanded: Bool { model.expandedTaskId == summary.id }
+    private var expanded: Bool { model.navigation.expandedTaskId == summary.id }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.sm) {
-            Button { model.expandedTaskId = expanded ? nil : summary.id } label: {
+            Button { model.navigation.expandedTaskId = expanded ? nil : summary.id } label: {
                 HStack(spacing: Space.md) {
                     VStack(alignment: .leading, spacing: Space.hairline) {
                         Text("@\(summary.tag.name)")

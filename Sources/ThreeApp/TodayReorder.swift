@@ -56,7 +56,7 @@ struct TodayMoveCommands: View {
     @FocusedValue(\.todayList) private var listShown
 
     private var target: String? {
-        guard listShown == true, model.destination == .today else { return nil }
+        guard listShown == true, model.navigation.destination == .today else { return nil }
         switch focus {
         case .card(let id)?: return id
         case .entry?: return nil

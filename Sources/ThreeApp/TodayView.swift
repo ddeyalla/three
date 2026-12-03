@@ -448,11 +448,11 @@ private struct TodayTaskCard: View {
 
     var body: some View {
         TaskCard(row: row, running: isRunning, selected: isSelected,
-                 expanded: isRunning || isSelected || model.expandedTaskId == row.id,
+                 expanded: isRunning || isSelected || model.navigation.expandedTaskId == row.id,
                  onTap: {
                      if model.isTodayClosed { model.reviewingDay = model.snapshot.day }
                      else if row.task.status.isOpen && model.running == nil { model.select(row) }
-                     else { model.toggleExpanded(row) }
+                     else { model.navigation.toggleExpanded(row) }
                  },
                  reorder: model.isTodayClosed ? nil : CardReorder(dragging: dragging,
                                       moveUp: index > 0 ? { model.moveTodayTask(row.id, by: -1) } : nil,

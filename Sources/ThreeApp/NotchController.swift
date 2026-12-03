@@ -197,7 +197,8 @@ final class NotchController {
     let surface = NotchSurface()
     private(set) var placement: NotchPlacement?
     private(set) var isVisible = false
-    @ObservationIgnored private unowned let model: AppModel
+    /// Strong: the app delegate owns both this and the model, and the model never refers back.
+    @ObservationIgnored private let model: AppModel
     @ObservationIgnored private let commands: NotchCommands
     @ObservationIgnored private var panel: NotchPanel?
     @ObservationIgnored private var presentation = NotchPresentation()

@@ -11,15 +11,15 @@ struct SettingsView: View {
     var notch: NotchController?
 
     var body: some View {
-        @Bindable var model = model
-        TabView(selection: $model.settingsTab) {
+        @Bindable var navigation = model.navigation
+        TabView(selection: $navigation.settingsTab) {
             Tab("Timer", systemImage: "timer", value: .timer) { TimerSettings(notch: notch) }
             Tab("Planning", systemImage: "calendar", value: .planning) { PlanningSettingsView() }
             Tab("Categories", systemImage: "circle.grid.2x2", value: .categories) { CategorySettings() }
             Tab("Blocking", systemImage: "hand.raised", value: .blocking) { BlockingSettings() }
             Tab("Connect", systemImage: "point.3.connected.trianglepath.dotted", value: .connect) { ConnectSettings() }
             Tab("Setup", systemImage: "keyboard", value: .setup) {
-                NativeSetupSettings { model.settingsTab = .connect }
+                NativeSetupSettings { model.navigation.settingsTab = .connect }
             }
         }
         .frame(width: 520, height: 460)

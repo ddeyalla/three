@@ -542,7 +542,7 @@ struct QuickAddField: View {
         .padding(.horizontal, Space.md)
         .glassEffect(.regular.tint(.white.opacity(focused ? 0.06 : 0)).interactive(), in: .rect(cornerRadius: Radius.card))
         .focusedValue(\.todayFocus, .entry)
-        .onChange(of: model.quickAddRequest) { claimQuickAdd() }
+        .onChange(of: model.navigation.quickAddRequest) { claimQuickAdd() }
         .onAppear { claimQuickAdd() }
     }
 
@@ -556,8 +556,8 @@ struct QuickAddField: View {
 
     /// ⌘N may switch views first, so a field that appears afterwards still takes the request.
     private func claimQuickAdd() {
-        guard claimsKeyboardShortcut, model.quickAddPending else { return }
-        model.quickAddPending = false
+        guard claimsKeyboardShortcut, model.navigation.quickAddPending else { return }
+        model.navigation.quickAddPending = false
         DispatchQueue.main.async { focused = true }
     }
 
