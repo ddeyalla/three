@@ -130,27 +130,31 @@ extension Store {
 
     // MARK: Reads
 
-    public func snapshot(for day: DayKey = .today) throws -> DaySnapshot {
-        try db.read { db in
-            let categories = try Category.filter(Column("deletedAt") == nil).order(Column("position")).fetchAll(db)
-            let plan = try DayPlan.filter(Column("day") == day && Column("deletedAt") == nil).fetchOne(db)
-            let tasks = try plan.map {
-                try FocusTask.filter(Column("dayPlanId") == $0.id && Column("deletedAt") == nil)
-                    .order(Column("position")).fetchAll(db)
-            } ?? []
-            let start = day.startDate, end = day.adding(days: 1).startDate
-            let sessions = try Session.filter(Column("startedAt") >= start && Column("startedAt") < end)
-                .order(Column("startedAt")).fetchAll(db)
-            let running = try runningSession(db)
-            let now = Date()
-            let rows = try self.rows(for: tasks, db, now: now)
-            var runningTask = rows.first { $0.id == running?.taskId }
-            if runningTask == nil, let taskId = running?.taskId, let t = try FocusTask.fetchOne(db, key: taskId) {
-                runningTask = try self.rows(for: [t], db, now: now).first
-            }
-            return DaySnapshot(day: day, plan: plan, tasks: rows, sessions: sessions, running: running,
-                               runningTask: runningTask, categories: categories, preferences: try preferences(db), takenAt: now)
+    /// Settles an expired pause first, so the snapshot never shows a session that has already ended.
+    public func snapshot(for day: DayKey = .today, now: Date = Date()) throws -> DaySnapshot {
+        try settleExpiredPause(now: now)
+        return try db.read { try snapshot(for: day, now: now, $0) }
+    }
+
+    /// One day's snapshot inside a read; the caller has already settled an expired pause.
+    func snapshot(for day: DayKey, now: Date, _ db: Database) throws -> DaySnapshot {
+        let categories = try Category.filter(Column("deletedAt") == nil).order(Column("position")).fetchAll(db)
+        let plan = try DayPlan.filter(Column("day") == day && Column("deletedAt") == nil).fetchOne(db)
+        let tasks = try plan.map {
+            try FocusTask.filter(Column("dayPlanId") == $0.id && Column("deletedAt") == nil)
+                .order(Column("position")).fetchAll(db)
+        } ?? []
+        let start = day.startDate, end = day.adding(days: 1).startDate
+        let sessions = try Session.filter(Column("startedAt") >= start && Column("startedAt") < end)
+            .order(Column("startedAt")).fetchAll(db)
+        let running = try runningSession(db)
+        let rows = try self.rows(for: tasks, db, now: now)
+        var runningTask = rows.first { $0.id == running?.taskId }
+        if runningTask == nil, let taskId = running?.taskId, let t = try FocusTask.fetchOne(db, key: taskId) {
+            runningTask = try self.rows(for: [t], db, now: now).first
         }
+        return DaySnapshot(day: day, plan: plan, tasks: rows, sessions: sessions, running: running,
+                           runningTask: runningTask, categories: categories, preferences: try preferences(db), takenAt: now)
     }
 
     public func categories() throws -> [Category] {
@@ -377,7 +381,7 @@ extension Store {
                 guard status != .carried else {
                     throw ThreeError.invalid("Carry the task to a later day instead of setting it to carried.")
                 }
-                if status == .active, try runningSession(db)?.taskId != id {
+                if status == .active, try runningSession(db, settlingAt: Date())?.taskId != id {
                     throw ThreeError.invalid("Start focus to activate a task.")
                 }
                 if let planId = t.dayPlanId, !t.status.countsTowardPlan, status.countsTowardPlan {
@@ -391,7 +395,7 @@ extension Store {
             try t.update(db)
             if let status { try setDone(id, status == .done, at: t.updatedAt, db) }
             // A closed task can't keep a timer running: done ends its block as done, otherwise as stopped.
-            if let status, !status.isOpen, var s = try runningSession(db), s.taskId == id {
+            if let status, !status.isOpen, var s = try runningSession(db, settlingAt: Date()), s.taskId == id {
                 if status == .done { s.outcome = .done }
                 if let sessionNote, !sessionNote.isEmpty { s.note = sessionNote }
                 try end(&s, reason: status == .done ? .completed : .stopped, at: Date(), db)
@@ -421,7 +425,7 @@ extension Store {
                 throw ThreeError.invalid("That task already moved to another day.")
             }
             let worked = try Session.filter(Column("taskId") == id).fetchCount(db) > 0
-            if var s = try runningSession(db), s.taskId == id { try end(&s, reason: .stopped, at: Date(), db) }
+            if var s = try runningSession(db, settlingAt: Date()), s.taskId == id { try end(&s, reason: .stopped, at: Date(), db) }
             if worked { t.status = .dropped } else { t.deletedAt = Date() }
             t.updatedAt = Date()
             try t.update(db)
@@ -431,9 +435,57 @@ extension Store {
     // MARK: Timer
 
     /// The running timer, if any. Every "what is running" read goes through here, so the rule for which session
-    /// counts as running lives in one place.
+    /// counts as running lives in one place. A read sees the database as the last settle left it: public read
+    /// entry points call `settleExpiredPause(now:)` first, so a pause past its limit has already ended.
     func runningSession(_ db: Database) throws -> Session? {
         try Session.filter(Column("endedAt") == nil).fetchOne(db)
+    }
+
+    /// The running timer, for a write: a pause past its limit at `now` is ended first, in the same transaction,
+    /// so no write ever extends, resumes or blocks on a session that has already ended.
+    func runningSession(_ db: Database, settlingAt now: Date) throws -> Session? {
+        try settleExpiredPause(db, now: now)
+        return try runningSession(db)
+    }
+
+    /// Ends a pause past its limit the way `stop` ends a session: stopped, no reflection, an active task left
+    /// partial. It takes effect at the limit, not when someone notices, with the paused time counted up to then.
+    /// The change is signalled on commit even when the surrounding write would not signal, such as an idle day close.
+    @discardableResult
+    func settleExpiredPause(_ db: Database, now: Date) throws -> Bool {
+        guard var s = try runningSession(db), let pausedAt = s.pausedAt, s.pauseHasExpired(at: now) else { return false }
+        let limit = pausedAt.addingTimeInterval(Session.pauseLimit)
+        // Recovery is tracked at the moment of noticing, which is never before a gap's last observation. The pause
+        // is whole minutes, so no rounding credit applies.
+        try trackRecoverySession(s, at: now, db)
+        s.pausedSeconds += Int(Session.pauseLimit)
+        s.pausedAt = nil
+        s.endedAt = limit
+        s.endReason = .stopped
+        s.updatedAt = limit
+        try s.update(db)
+        try leaveTaskPartial(s, at: limit, db)
+        let path = self.db.path
+        db.afterNextTransaction(onCommit: { _ in ChangeSignal.post(databasePath: path) })
+        return true
+    }
+
+    /// Persists the end of a pause past its limit, if there is one. Reads first, so it opens no write transaction
+    /// when nothing has expired. Every public read that reports the timer calls this, so the CLI, MCP, the browser
+    /// host, day close and the app all see the same ended session whether or not the app is open.
+    @discardableResult
+    public func settleExpiredPause(now: Date = Date()) throws -> Bool {
+        let due = try db.read { try runningSession($0)?.pauseHasExpired(at: now) ?? false }
+        guard due else { return false }
+        return try db.write { try settleExpiredPause($0, now: now) }
+    }
+
+    /// What `stop` does to the task: a block stopped while its task was active leaves it partial.
+    private func leaveTaskPartial(_ s: Session, at now: Date, _ db: Database) throws {
+        if let taskId = s.taskId, var t = try FocusTask.fetchOne(db, key: taskId), t.status == .active {
+            t.status = .partial; t.updatedAt = now
+            try t.update(db)
+        }
     }
 
     private func end(_ s: inout Session, reason: EndReason, at now: Date, _ db: Database) throws {
@@ -457,7 +509,7 @@ extension Store {
 
     @discardableResult
     private func startFocus(taskId: String?, minutes: Int? = nil, now: Date, _ db: Database) throws -> Session {
-        if var running = try runningSession(db) {
+        if var running = try runningSession(db, settlingAt: now) {
             guard running.kind == .break else { throw ThreeError.alreadyRunning }
             try end(&running, reason: .completed, at: now, db)
         }
@@ -530,7 +582,7 @@ extension Store {
                 }
                 return copy
             }
-            var (t, plan) = try carrySource(id, db)
+            var (t, plan) = try carrySource(id, now: now, db)
             guard let destination = destination.resolved(sourceDay: plan.day) else { throw ThreeError.noSuchTask(id) }
             guard destination > plan.day else { throw ThreeError.invalid("Carry unfinished work to a later day.") }
             let target = try planRow(destination, source: .app, db)
@@ -569,14 +621,14 @@ extension Store {
         }
         guard due != nil else { return }
         try write { db in
-            guard var s = try runningSession(db), s.kind == .break, !s.isPaused, s.remaining(at: now) <= 0 else { return }
+            guard var s = try runningSession(db, settlingAt: now), s.kind == .break, !s.isPaused, s.remaining(at: now) <= 0 else { return }
             try end(&s, reason: .completed, at: min(now, s.plannedEnd), db)
         }
     }
 
     public func pause(expectedSessionID: String? = nil, now: Date = Date()) throws {
         try write { db in
-            guard var s = try runningSession(db) else { throw ThreeError.noRunningSession }
+            guard var s = try runningSession(db, settlingAt: now) else { throw ThreeError.noRunningSession }
             if let expectedSessionID, s.id != expectedSessionID {
                 throw ThreeError.invalid("This timer changed. Use the current session's controls.")
             }
@@ -589,7 +641,7 @@ extension Store {
 
     public func resume(expectedSessionID: String? = nil, now: Date = Date()) throws {
         try write { db in
-            guard var s = try runningSession(db) else { throw ThreeError.noRunningSession }
+            guard var s = try runningSession(db, settlingAt: now) else { throw ThreeError.noRunningSession }
             if let expectedSessionID, s.id != expectedSessionID {
                 throw ThreeError.invalid("This timer changed. Use the current session's controls.")
             }
@@ -604,7 +656,7 @@ extension Store {
     public func extend(minutes: Int, expectedSession: Session? = nil, now: Date = Date()) throws {
         guard (1...480).contains(minutes) else { throw ThreeError.invalid("Add 1 to 480 minutes.") }
         try write { db in
-            guard var s = try runningSession(db) else { throw ThreeError.noRunningSession }
+            guard var s = try runningSession(db, settlingAt: now) else { throw ThreeError.noRunningSession }
             try trackRecoverySession(s, at: now, db)
             if let expectedSession, !ReflectionPrompt(session: expectedSession, openedAt: now).matches(s) {
                 throw ThreeError.invalid("This focus block changed. Open its reflection again.")
@@ -620,12 +672,9 @@ extension Store {
     /// Ends whatever is running without a reflection.
     public func stop(now: Date = Date()) throws {
         try write { db in
-            guard var s = try runningSession(db) else { throw ThreeError.noRunningSession }
+            guard var s = try runningSession(db, settlingAt: now) else { throw ThreeError.noRunningSession }
             try end(&s, reason: .stopped, at: now, db)
-            if let taskId = s.taskId, var t = try FocusTask.fetchOne(db, key: taskId), t.status == .active {
-                t.status = .partial; t.updatedAt = now
-                try t.update(db)
-            }
+            try leaveTaskPartial(s, at: now, db)
         }
     }
 
@@ -651,7 +700,7 @@ extension Store {
     private func finishFocus(outcome: Outcome, rating: FocusRating, note: String?, markTaskDone: Bool,
                              expectedSession: Session?, ending: Result<FocusEnding, any Error>, now: Date) throws {
         try write { db in
-            guard var s = try runningSession(db), s.kind == .focus else { throw ThreeError.noRunningSession }
+            guard var s = try runningSession(db, settlingAt: now), s.kind == .focus else { throw ThreeError.noRunningSession }
             if let expectedSession, !ReflectionPrompt(session: expectedSession, openedAt: now).matches(s) {
                 throw ThreeError.invalid("This focus block changed. Open its reflection again.")
             }
@@ -715,7 +764,7 @@ extension Store {
     private func startBreak(minutes: Int?, now: Date, _ db: Database) throws -> Session {
         let planned = try minutes ?? suggestedBreakMinutes(now: now, db)
         guard (1...120).contains(planned) else { throw ThreeError.invalid("Breaks are 1 to 120 minutes.") }
-        if var running = try runningSession(db) {
+        if var running = try runningSession(db, settlingAt: now) {
             guard running.kind == .break else { throw ThreeError.alreadyRunning }
             try end(&running, reason: .stopped, at: now, db)
         }

@@ -21,6 +21,7 @@ extension Store {
     /// Inclusive local dates, bounded to one year per read.
     public func history(from: DayKey, through to: DayKey) throws -> [Session] {
         let range = try HistoryRange(from: from, through: to)
+        try settleExpiredPause()
         return try db.read { db in
             try Session.filter(Column("startedAt") >= range.start && Column("startedAt") < range.end)
                 .order(Column("startedAt"), Column("id")).fetchAll(db)

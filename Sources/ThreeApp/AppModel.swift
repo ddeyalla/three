@@ -62,6 +62,9 @@ final class AppModel {
     /// The session whose pending request was last removed because it must not be scheduled, so a long pause
     /// doesn't remove it again every second.
     @ObservationIgnored private var withdrawnSessionID: String?
+    /// When the running session's pause reaches its limit and ends (PRODUCT §6). The tick compares the clock with
+    /// this in memory and reloads once when it passes; the reload's read persists the stop. Nil when nothing is paused.
+    @ObservationIgnored private var pauseDeadline: Date?
     @ObservationIgnored private var reflectionNote = ""
     @ObservationIgnored lazy var reflection = ReflectionPanelController(model: self)
     @ObservationIgnored lazy var appBlocker = AppBlocker(model: self)
@@ -92,10 +95,11 @@ final class AppModel {
                 closeCursor = closes.nextAfter
             }
             nextCloseCheck = date.addingTimeInterval(60)
-            snapshot = try store.snapshot(for: DayKey(date))
+            try store.settleExpiredPause(now: date)
+            snapshot = try store.snapshot(for: DayKey(date), now: date)
             inbox = try store.inbox()
             carryover = try store.carryover(before: DayKey(date))
-            upcoming = try store.upcoming()
+            upcoming = try store.upcoming(now: date)
             logbook = try store.logbook()
             tagSummaries = try store.tagSummaries()
             deferredReflections = try store.deferredReflections()
@@ -104,6 +108,7 @@ final class AppModel {
         } catch {
             fatalError("Three can't open its database: \(error)")
         }
+        pauseDeadline = snapshot.running?.pauseExpiry
         // THREE_OPEN=inbox|upcoming|done|tags opens on that view, and day|history|trends opens
         // the Review sheet there, for screenshots and scripts. Anything else stays on Today.
         if let open = ProcessInfo.processInfo.environment["THREE_OPEN"] {
@@ -230,6 +235,11 @@ final class AppModel {
 
     func tick() {
         now = clock().date
+        // A paused session ends at its limit: one reload at that moment, no read or write on the other ticks.
+        if let deadline = pauseDeadline, now >= deadline {
+            pauseDeadline = nil
+            reload()
+        }
         if refreshRecovery() { reload(checkClose: false) }
         if runsSystemEffects { planning.poll(now: now) }
         if snapshot.day != DayKey(now) { reload() }
@@ -280,14 +290,16 @@ final class AppModel {
         do {
             if checkClose { checkDayClose(at: now) }
             let before = snapshot.running
-            snapshot = try store.snapshot(for: DayKey(now))
+            try store.settleExpiredPause(now: now)
+            snapshot = try store.snapshot(for: DayKey(now), now: now)
+            pauseDeadline = snapshot.running?.pauseExpiry
             if let before, let running, before.id == running.id,
                before.recoveryTrimSeconds != running.recoveryTrimSeconds {
                 invalidateRecovery([running.id])
             }
             inbox = try store.inbox()
             carryover = try store.carryover(before: snapshot.day)
-            upcoming = try store.upcoming()
+            upcoming = try store.upcoming(now: now)
             logbook = try store.logbook()
             tagSummaries = try store.tagSummaries()
             deferredReflections = try store.deferredReflections()

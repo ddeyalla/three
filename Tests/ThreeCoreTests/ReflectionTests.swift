@@ -52,10 +52,10 @@ func changedFocusCannotBeEndedByOldReflection(change: String) throws {
         try store.stop(now: at)
         try store.startFocus(taskId: prompt.session.taskId, now: at)
     }
-    let before = try store.snapshot()
+    let before = try store.snapshot(now: at)
     #expect(try !store.deferReflection(prompt, now: prompt.deadline))
-    #expect(try store.snapshot().running == before.running)
-    #expect(try store.snapshot().sessions == before.sessions)
+    #expect(try store.snapshot(now: prompt.deadline).running == before.running)
+    #expect(try store.snapshot(now: prompt.deadline).sessions == before.sessions)
     #expect(try store.deferredReflections().isEmpty)
     let expectedError: ThreeError = change == "stop" ? .noRunningSession
         : .invalid("This focus block changed. Open its reflection again.")
@@ -63,11 +63,11 @@ func changedFocusCannotBeEndedByOldReflection(change: String) throws {
         try store.finishFocus(outcome: .done, rating: .focused, note: nil, markTaskDone: true,
                               expectedSession: prompt.session, now: prompt.deadline)
     }
-    #expect(try store.snapshot().running == before.running)
+    #expect(try store.snapshot(now: prompt.deadline).running == before.running)
     #expect(throws: expectedError) {
         try store.extend(minutes: 15, expectedSession: prompt.session, now: prompt.deadline)
     }
-    #expect(try store.snapshot().running == before.running)
+    #expect(try store.snapshot(now: prompt.deadline).running == before.running)
 }
 
 @Test func editingSavedReflectionLeavesNewerFocusAndTaskAlone() throws {

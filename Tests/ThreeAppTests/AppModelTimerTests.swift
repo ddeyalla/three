@@ -41,6 +41,26 @@ private final class TimerFixture {
 }
 
 @Suite @MainActor struct AppModelTimerTests {
+    /// The app wakes once at the pause's limit: the stop is persisted then, and the screen shows it.
+    @Test func aPauseEndsAtItsLimitInTheApp() throws {
+        let fixture = try TimerFixture()
+        defer { fixture.cleanup() }
+        let session = try fixture.focus(minutes: 25)
+        try fixture.store.pause(now: fixture.start.addingTimeInterval(60))
+        fixture.seconds = 61
+        let model = fixture.model()
+        defer { model.shutdown() }
+        fixture.seconds = 60 + 15 * 60 - 1
+        model.tick()
+        #expect(model.running?.id == session.id)
+        fixture.seconds = 60 + 15 * 60
+        model.tick()
+        #expect(model.running == nil)
+        let ended = try #require(model.snapshot.sessions.first { $0.id == session.id })
+        #expect(ended.endReason == .stopped && ended.endedAt == fixture.start.addingTimeInterval(60 + 15 * 60))
+        #expect(model.snapshot.tasks.first?.task.status == .partial)
+    }
+
     @Test func closingAPromptOpenedEarlyStillPromptsAtTheBlocksEnd() throws {
         let fixture = try TimerFixture()
         defer { fixture.cleanup() }

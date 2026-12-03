@@ -77,7 +77,7 @@ extension Store {
     public func schedule(_ id: String, on day: DayKey?) throws {
         try write { db in
             var t = try editableTask(id, db)
-            if try runningSession(db)?.taskId == id {
+            if try runningSession(db, settlingAt: Date())?.taskId == id {
                 throw ThreeError.invalid("Finish the running block before moving its task.")
             }
             let plan = try day.map { try planRow($0, source: .app, db) }
@@ -102,8 +102,9 @@ extension Store {
     }
 
     /// The next `days` days after `from`, each with its planned tasks. Empty days are included.
-    public func upcoming(days: Int = 7, from: DayKey = .today) throws -> [DaySnapshot] {
-        try (1...days).map { try snapshot(for: from.adding(days: $0)) }
+    public func upcoming(days: Int = 7, from: DayKey = .today, now: Date = Date()) throws -> [DaySnapshot] {
+        try settleExpiredPause(now: now)
+        return try db.read { db in try (1...days).map { try snapshot(for: from.adding(days: $0), now: now, db) } }
     }
 
     // MARK: Steps

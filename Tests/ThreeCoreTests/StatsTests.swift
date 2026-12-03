@@ -335,8 +335,10 @@ private func statsEvent(_ store: Store, rule: String, session: String?, at: Stri
     try store.stop(now: at.addingTimeInterval(2400))
     try store.startFocus(taskId: task.id, now: at.addingTimeInterval(2700))
     try store.pause(now: at.addingTimeInterval(3000))
+    // Ten minutes into the pause the last block is still running, so its break choice is pending. (A pause past
+    // 15 minutes would have ended it as stopped.)
     let report = try store.stats(from: DayKey("2026-11-02")!, through: DayKey("2026-11-02")!,
-                                 now: at.addingTimeInterval(10000), calendar: statsCalendar())
+                                 now: at.addingTimeInterval(3600), calendar: statsCalendar())
     #expect(report.metrics.focusSeconds == 1800)
     #expect(report.metrics.breaks.endedFocusSessionCount == 3)
     #expect(report.metrics.breaks.pendingFocusSessionCount == 1)

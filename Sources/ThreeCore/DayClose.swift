@@ -192,7 +192,8 @@ extension Store {
 
     public func dayCloseStatus(for day: DayKey, now: Date = Date(),
                                pendingRecovery: DayCloseRecoveryCheck? = nil) throws -> DayCloseResult {
-        try db.read { try dayCloseStatus(day, now: now, pendingRecovery: pendingRecovery, $0) }
+        try settleExpiredPause(now: now)
+        return try db.read { try dayCloseStatus(day, now: now, pendingRecovery: pendingRecovery, $0) }
     }
 
     private func dayCloseStatus(_ day: DayKey, now: Date, pendingRecovery: DayCloseRecoveryCheck?,
@@ -224,7 +225,10 @@ extension Store {
     @discardableResult
     public func closeDay(_ day: DayKey = .today, now: Date = Date(),
                          pendingRecovery: DayCloseRecoveryCheck? = nil) throws -> DayCloseResult {
-        try write(signalIf: { $0.didClose }) { try closeDay(day, now: now, pendingRecovery: pendingRecovery, $0) }.result
+        try write(signalIf: { $0.didClose }) { db in
+            try settleExpiredPause(db, now: now)
+            return try closeDay(day, now: now, pendingRecovery: pendingRecovery, db)
+        }.result
     }
 
     private func closeDay(_ day: DayKey, now: Date, pendingRecovery: DayCloseRecoveryCheck?,
@@ -251,12 +255,24 @@ extension Store {
     public func closeEligibleDays(now: Date = Date(), limit: Int = 7, after: DayKey? = nil,
                                   pendingRecovery: DayCloseRecoveryCheck? = nil) throws -> DayCloseBatch {
         guard (1...31).contains(limit) else { throw ThreeError.invalid("Close 1 to 31 days at a time.") }
+        // The app asks once a minute. Answer from a read when nothing would change, so an idle minute opens no
+        // write transaction; only a day that is ready, or a pause past its limit, takes the writer.
+        let quiet = try db.read { db -> DayCloseBatch? in
+            guard try runningSession(db)?.pauseHasExpired(at: now) != true else { return nil }
+            let days = try closeCandidates(now: now, limit: limit, after: after, db)
+            var attempts: [DayCloseAttempt] = []
+            for day in days.prefix(limit) {
+                let status = try dayCloseStatus(day, now: now, pendingRecovery: pendingRecovery, db)
+                if case .ready = status { return nil }
+                attempts.append(DayCloseAttempt(day: day, result: status))
+            }
+            return DayCloseBatch(attempts: attempts, nextAfter: days.count > limit ? attempts.last?.day : nil)
+        }
+        if let quiet { return quiet }
         return try write(signalIf: { $0.didClose }) { db in
-            let days = try DayKey.fetchAll(db, sql: """
-                SELECT day FROM dayPlan WHERE status = 'committed' AND deletedAt IS NULL AND day <= ?
-                AND (? IS NULL OR day > ?) AND EXISTS (SELECT 1 FROM task WHERE dayPlanId = dayPlan.id AND deletedAt IS NULL)
-                ORDER BY day LIMIT ?
-                """, arguments: [DayKey(now), after, after, limit + 1])
+            // A forgotten pause holds a day open only until its limit.
+            try settleExpiredPause(db, now: now)
+            let days = try closeCandidates(now: now, limit: limit, after: after, db)
             var didClose = false
             let attempts = try days.prefix(limit).map { day in
                 let outcome = try closeDay(day, now: now, pendingRecovery: pendingRecovery, db)
@@ -265,6 +281,15 @@ extension Store {
             }
             return (batch: DayCloseBatch(attempts: attempts, nextAfter: days.count > limit ? attempts.last?.day : nil), didClose: didClose)
         }.batch
+    }
+
+    /// Committed days up to `now` that still have tasks, oldest first: one more than `limit`, to tell whether more remain.
+    private func closeCandidates(now: Date, limit: Int, after: DayKey?, _ db: Database) throws -> [DayKey] {
+        try DayKey.fetchAll(db, sql: """
+            SELECT day FROM dayPlan WHERE status = 'committed' AND deletedAt IS NULL AND day <= ?
+            AND (? IS NULL OR day > ?) AND EXISTS (SELECT 1 FROM task WHERE dayPlanId = dayPlan.id AND deletedAt IS NULL)
+            ORDER BY day LIMIT ?
+            """, arguments: [DayKey(now), after, after, limit + 1])
     }
 
     public func recentDayCloses(limit: Int = 31) throws -> [DayCloseSummary] {
@@ -299,13 +324,13 @@ extension Store {
         try db.read { try CarryDecision.fetchOne($0, key: taskId) }
     }
 
-    func carrySource(_ id: String, _ db: Database) throws -> (FocusTask, DayPlan) {
+    func carrySource(_ id: String, now: Date, _ db: Database) throws -> (FocusTask, DayPlan) {
         guard let task = try FocusTask.fetchOne(db, key: id), task.deletedAt == nil else { throw ThreeError.noSuchTask(id) }
         guard task.status.isOpen else { throw ThreeError.invalid("Only open tasks can be carried or dismissed.") }
         guard let planId = task.dayPlanId, let plan = try DayPlan.fetchOne(db, key: planId), plan.deletedAt == nil else {
             throw ThreeError.invalid("That task isn't planned for a day.")
         }
-        guard try runningSession(db)?.taskId != id else { throw ThreeError.invalid("Finish the running block before moving its task.") }
+        guard try runningSession(db, settlingAt: now)?.taskId != id else { throw ThreeError.invalid("Finish the running block before moving its task.") }
         guard try Session.filter(Column("taskId") == id && Column("reflectionPending") == true).fetchCount(db) == 0 else {
             throw ThreeError.invalid("Review the saved reflection before carrying or dismissing this task.")
         }
@@ -326,7 +351,7 @@ extension Store {
                 guard existing.decision == .dismissed else { throw ThreeError.invalid("That work has already been accepted.") }
                 return existing
             }
-            var (task, _) = try carrySource(id, db)
+            var (task, _) = try carrySource(id, now: now, db)
             let decision = CarryDecision(sourceTaskId: id, decision: .dismissed, copyTaskId: nil, destinationDay: nil, decidedAt: now)
             try decision.insert(db)
             task.status = .dropped

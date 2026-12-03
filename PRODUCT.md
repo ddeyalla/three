@@ -157,7 +157,7 @@ Plus one streak number: days in a row on which you committed a plan and finished
 ## 6. Timer and break rules
 
 - **Length:** a session defaults to the smaller of (block time left, preferred session length, default 45 min). A 90-minute block runs as 2 × 45 by default. You can drag the dial to change it.
-- **Pause:** allowed. Paused time is recorded and doesn't count as focus. A pause longer than 15 minutes ends the session as `stopped`.
+- **Pause:** allowed. Paused time is recorded and doesn't count as focus. A pause longer than 15 minutes ends the session as `stopped`, 15 minutes after it was paused, whether or not Three is open. The app, the CLI, MCP and the blocker all report it ended; resuming before then carries on as usual.
 - **Overrun:** at 0:00 the reflection panel appears. If you keep working without answering, the timer counts up in amber (`+04:12`), and the overrun is logged as focus.
 - **Breaks:** 5 min after a session; 15 min after about 100 minutes of focus without a long break. Breaks are always optional. Skipped breaks are counted and shown in the day summary, not nagged about.
 - **Break-end:** a soft chime and a notification: "Break's over. Next: <task> (45m)" with a **Start** action.

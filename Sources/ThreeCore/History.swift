@@ -128,6 +128,7 @@ extension Store {
     public func historyReport(from: DayKey, through: DayKey, now: Date = Date(),
                               calendar: Calendar = .current) throws -> HistoryReport {
         let range = try HistoryRange(from: from, through: through, calendar: calendar)
+        try settleExpiredPause(now: now)
         return try db.read { db in
             try historyReport(from: from, through: through, now: now, range: range, db: db)
         }

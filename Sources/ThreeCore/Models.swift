@@ -247,6 +247,21 @@ public struct Session: Codable, Hashable, Identifiable, FetchableRecord, Persist
     public var isRunning: Bool { endedAt == nil }
     public var isPaused: Bool { pausedAt != nil }
 
+    /// A pause longer than this ends the session as stopped (PRODUCT §6). The same bound lets go of blocking,
+    /// so the timer and the blocker end a forgotten pause at the same instant.
+    public static let pauseLimit: TimeInterval = BlockPolicy.staleSessionGrace
+
+    /// When a paused running session ends on its own; nil unless it is running and paused.
+    public var pauseExpiry: Date? {
+        guard isRunning, let pausedAt else { return nil }
+        return pausedAt.addingTimeInterval(Self.pauseLimit)
+    }
+
+    /// Whether the pause has reached its limit at `now`. At exactly the limit it has.
+    public func pauseHasExpired(at now: Date) -> Bool {
+        pauseExpiry.map { now >= $0 } ?? false
+    }
+
     /// Seconds of actual work, excluding pauses, up to `now` (or the end).
     public func elapsed(at now: Date) -> TimeInterval {
         max(0, recordedElapsed(at: now) - recoveryTrimSeconds)

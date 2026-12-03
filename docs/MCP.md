@@ -73,13 +73,13 @@ A `?` marks an optional field. All other fields are required unless a row says o
 | `list_categories` | none | Category records, including archived categories. |
 | `upsert_category` | `id?`, `name?`, `color_hex?`, `archived?` | Without `id`, requires `name` and `color_hex` and returns a new active category. With `id`, edits the existing category and returns `{ok:true}`. Colors use `#RRGGBB`. Cannot archive the last active category. |
 | `start_focus` | `task_id?`, `minutes?` | The new session record. Without ID, uses the next open task today. Minutes range from 1 through 480. Store defaults apply when omitted. |
-| `pause` | none | `{ok:true}`. Repeating pause on a paused timer is harmless. |
-| `resume` | none | `{ok:true}`. Repeating resume on an unpaused timer is harmless. |
+| `pause` | none | `{ok:true}`. Repeating pause on a paused timer is harmless. A pause that reaches 15 minutes ends the session as `stopped` at that mark, with the task left partial, as `stop` would. |
+| `resume` | none | `{ok:true}`. Repeating resume on an unpaused timer is harmless. After a pause has reached 15 minutes the session has ended, and `resume` reports "Nothing is running." |
 | `stop` | none | `{ok:true}`. Ends a timer without reflection. A focused task becomes partial. |
 | `extend` | `minutes` | `{ok:true}`. Adds 1 through 480 minutes. An overrun extends from now. |
 | `start_break` | `minutes?` | The new break session. Explicit minutes range from 1 through 120. |
 | `finish_focus` | `outcome`, `rating`, `mark_task_done`, `note?` | `{ok:true}`. Outcome is `done`, `progress`, or `stuck`. Rating is 1, 2, or 3. `mark_task_done` is a boolean. Records reflection and ends focus without continuation. |
-| `get_status` | none | The running timer summary or `null`. Includes `remainingSeconds`, which is negative during overrun. |
+| `get_status` | none | The running timer summary or `null`. Includes `remainingSeconds`, which is negative during overrun. `null` once a pause has reached 15 minutes. |
 | `get_recovery` | none | Shared `RecoveryStatus` with an optional observing gap, pending reviews, affected sessions, saved eligible trim seconds, and sorted unresolved session IDs. Read-only. Manual channel only. |
 | `decide_recovery` | `id`, `decision` | Shared `RecoveryGap` after explicit `keep` or `trim`. Requires an exact gap UUID with its original spelling. The first durable decision wins, including contradictory retries. Trim refuses an unreliable clock or an interruption still being observed. Corrects only the saved affected sessions. Manual channel only. |
 | `get_carryover` | `date` | Task rows for unfinished planned tasks before the given date, oldest day first. Undated inbox tasks are excluded. Reads do not move tasks. Closed-day work remains read-only. |

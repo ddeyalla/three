@@ -179,7 +179,8 @@ public struct StatsReport: Codable, Hashable, Sendable {
 }
 
 extension Store {
-    /// Defaults to 28 civil dates ending today. Reports never read more than 366 dates or write data.
+    /// Defaults to 28 civil dates ending today. Reports never read more than 366 dates, and write nothing but the
+    /// end of a pause past its limit (`settleExpiredPause`), which every timer read persists first.
     public func stats(from: DayKey? = nil, through: DayKey? = nil, now: Date = Date(),
                       calendar: Calendar = .current) throws -> StatsReport {
         let today = DayKey(now, calendar: calendar)
@@ -187,75 +188,81 @@ extension Store {
         let from = from ?? through.adding(days: -27)
         let range = try HistoryRange(from: from, through: through, calendar: calendar)
         guard through <= today else { throw ThreeError.invalid("Statistics cannot include future dates.") }
+        try settleExpiredPause(now: now)
         return try db.read { db in
-            let history = try historyReport(from: from, through: through, now: now, range: range, db: db)
-            let focus = history.days.flatMap(\.sessions).filter { $0.session.kind == .focus }
-            let focusById = Dictionary(uniqueKeysWithValues: history.days.flatMap { day in
-                day.sessions.filter { $0.session.kind == .focus }.map { ($0.id, (day: day.day, session: $0)) }
-            })
-            let focusIds = focus.map(\.id)
-            let eventRows = try SQLRequest<Row>("""
-                SELECT e.at, e.ruleId, e.sessionId, e.action, r.kind AS targetKind, r.value AS targetValue, s.kind AS sessionKind
-                FROM blockEvent e LEFT JOIN blockRule r ON r.id = e.ruleId
-                LEFT JOIN session s ON s.id = e.sessionId
-                WHERE e.sessionId IN \(focusIds)
-                   OR (e.at >= \(range.start) AND e.at < \(range.end) AND (s.id IS NULL OR s.kind <> 'focus'))
-                ORDER BY e.at, e.id
-                """).fetchAll(db)
-            let events = eventRows.map { row -> StatsEvent in
-                let sessionId: String? = row["sessionId"]
-                let linked = sessionId.flatMap { focusById[$0] }
-                let at: Date = row["at"]
-                return StatsEvent(day: linked?.day ?? DayKey(at, calendar: range.calendar),
-                                  ruleId: row["ruleId"], kind: row["targetKind"], target: row["targetValue"],
-                                  isHit: (row["action"] as String) == "blocked", associated: linked != nil,
-                                  unresolvedSession: sessionId != nil && (row["sessionKind"] as String?) == nil,
-                                  tagIds: Set(linked?.session.tags.map(\.id) ?? []))
-            }
-            let commitmentRows = try SQLRequest<Row>("SELECT * FROM planCommitment WHERE planId IN \(history.days.compactMap(\.plan?.id))").fetchAll(db)
-            let commitments = try Dictionary(uniqueKeysWithValues: commitmentRows.map { row in
-                let tasks = try JSONDecoder().decode([CommittedTask].self, from: Data((row["tasksJSON"] as String).utf8))
-                return (row["planId"] as String, PlanCommitment(capturedAt: row["capturedAt"], tasks: tasks))
-            })
-            let taskIds = Set(history.days.flatMap(\.tasks).map(\.id))
-                .union(commitments.values.flatMap(\.tasks).map(\.taskId))
-            let taskRows = try Dictionary(uniqueKeysWithValues: FocusTask.filter(taskIds.contains(Column("id"))).fetchAll(db).map { ($0.id, $0) })
-            let tagsByTask = try self.tags(for: Array(taskIds), db)
-            let doneRows = try SQLRequest<Row>("SELECT id, doneAt FROM task WHERE id IN \(taskIds) AND doneAt IS NOT NULL").fetchAll(db)
-            let doneAt = Dictionary(uniqueKeysWithValues: doneRows.map { ($0["id"] as String, $0["doneAt"] as Date) })
-            let closeRows = try SQLRequest<Row>("SELECT day, summaryJSON FROM dayClose WHERE day IN \(range.days)").fetchAll(db)
-            let closes = try Dictionary(uniqueKeysWithValues: closeRows.map { row in
-                let summary = try JSONDecoder().decode(DayCloseSummary.self, from: Data((row["summaryJSON"] as String).utf8))
-                return (row["day"] as DayKey, summary)
-            })
-            let breaks = try RecordedBreakDecision.filter(focusIds.contains(Column("sessionId"))).fetchAll(db)
-            let evidence = StatsEvidence(commitments: commitments, closes: closes,
-                                         breakDecisions: Dictionary(uniqueKeysWithValues: breaks.map { ($0.sessionId, $0.decision) }),
-                                         tasks: taskRows, tags: tagsByTask)
-            let buckets = StatsEventBuckets(events)
-            let days = statsDays(history.days, events: buckets, evidence: evidence, tagId: nil, today: today, doneAt: doneAt, calendar: range.calendar)
-            let metrics = statsMetrics(history.days, events: buckets, evidence: evidence, tagId: nil)
-            let tags = Dictionary(grouping: tagsByTask.values.flatMap { $0 }, by: \.id)
-                .values.compactMap(\.first).sorted { ($0.name, $0.id) < ($1.name, $1.id) }
-                .map { tag in
-                    StatsTag(tag: tag, metrics: statsMetrics(history.days, events: buckets, evidence: evidence, tagId: tag.id),
-                             days: statsDays(history.days, events: buckets, evidence: evidence, tagId: tag.id, today: today, doneAt: doneAt, calendar: range.calendar),
-                             weeks: statsWeeks(history.days, events: buckets, evidence: evidence, tagId: tag.id, today: today))
-                }
-            return StatsReport(from: from, through: through, takenAt: now, timeZoneIdentifier: history.timeZoneIdentifier,
-                               isPartial: through == today, provenance: StatsProvenance(),
-                               missingData: StatsMissingData(commitmentSnapshotsUnavailable: metrics.legacyCommittedPlanCount > 0, historicalCoverageUnknown: true,
-                                                            blockerCoverageUnknown: true, missingRatingCount: metrics.quality.missingRatingCount,
-                                                            missingTaskReferenceCount: focus.filter { $0.task == nil }.count,
-                                                            missingCategoryReferenceCount: focus.filter { $0.category == nil }.count,
-                                                            unresolvedBlockSessionEventCount: metrics.blocks.unresolvedSessionEventCount,
-                                                            missingBreakDecisionCount: metrics.breaks.missingDecisionCount,
-                                                            missingCompletionTimestampCount: taskRows.values.filter { $0.status == .done && doneAt[$0.id] == nil }.count,
-                                                            committedTasksMissingCurrentReferences: commitments.values.flatMap(\.tasks).filter { taskRows[$0.taskId] == nil }.count),
-                               metrics: metrics, days: days,
-                               weeks: statsWeeks(history.days, events: buckets, evidence: evidence, tagId: nil, today: today), tags: tags,
-                               streak: statsStreak(days, today: today))
+            try stats(from: from, through: through, today: today, now: now, calendar: calendar, range: range, db: db)
         }
+    }
+
+    private func stats(from: DayKey, through: DayKey, today: DayKey, now: Date, calendar: Calendar,
+                       range: HistoryRange, db: Database) throws -> StatsReport {
+        let history = try historyReport(from: from, through: through, now: now, range: range, db: db)
+        let focus = history.days.flatMap(\.sessions).filter { $0.session.kind == .focus }
+        let focusById = Dictionary(uniqueKeysWithValues: history.days.flatMap { day in
+            day.sessions.filter { $0.session.kind == .focus }.map { ($0.id, (day: day.day, session: $0)) }
+        })
+        let focusIds = focus.map(\.id)
+        let eventRows = try SQLRequest<Row>("""
+            SELECT e.at, e.ruleId, e.sessionId, e.action, r.kind AS targetKind, r.value AS targetValue, s.kind AS sessionKind
+            FROM blockEvent e LEFT JOIN blockRule r ON r.id = e.ruleId
+            LEFT JOIN session s ON s.id = e.sessionId
+            WHERE e.sessionId IN \(focusIds)
+               OR (e.at >= \(range.start) AND e.at < \(range.end) AND (s.id IS NULL OR s.kind <> 'focus'))
+            ORDER BY e.at, e.id
+            """).fetchAll(db)
+        let events = eventRows.map { row -> StatsEvent in
+            let sessionId: String? = row["sessionId"]
+            let linked = sessionId.flatMap { focusById[$0] }
+            let at: Date = row["at"]
+            return StatsEvent(day: linked?.day ?? DayKey(at, calendar: range.calendar),
+                              ruleId: row["ruleId"], kind: row["targetKind"], target: row["targetValue"],
+                              isHit: (row["action"] as String) == "blocked", associated: linked != nil,
+                              unresolvedSession: sessionId != nil && (row["sessionKind"] as String?) == nil,
+                              tagIds: Set(linked?.session.tags.map(\.id) ?? []))
+        }
+        let commitmentRows = try SQLRequest<Row>("SELECT * FROM planCommitment WHERE planId IN \(history.days.compactMap(\.plan?.id))").fetchAll(db)
+        let commitments = try Dictionary(uniqueKeysWithValues: commitmentRows.map { row in
+            let tasks = try JSONDecoder().decode([CommittedTask].self, from: Data((row["tasksJSON"] as String).utf8))
+            return (row["planId"] as String, PlanCommitment(capturedAt: row["capturedAt"], tasks: tasks))
+        })
+        let taskIds = Set(history.days.flatMap(\.tasks).map(\.id))
+            .union(commitments.values.flatMap(\.tasks).map(\.taskId))
+        let taskRows = try Dictionary(uniqueKeysWithValues: FocusTask.filter(taskIds.contains(Column("id"))).fetchAll(db).map { ($0.id, $0) })
+        let tagsByTask = try self.tags(for: Array(taskIds), db)
+        let doneRows = try SQLRequest<Row>("SELECT id, doneAt FROM task WHERE id IN \(taskIds) AND doneAt IS NOT NULL").fetchAll(db)
+        let doneAt = Dictionary(uniqueKeysWithValues: doneRows.map { ($0["id"] as String, $0["doneAt"] as Date) })
+        let closeRows = try SQLRequest<Row>("SELECT day, summaryJSON FROM dayClose WHERE day IN \(range.days)").fetchAll(db)
+        let closes = try Dictionary(uniqueKeysWithValues: closeRows.map { row in
+            let summary = try JSONDecoder().decode(DayCloseSummary.self, from: Data((row["summaryJSON"] as String).utf8))
+            return (row["day"] as DayKey, summary)
+        })
+        let breaks = try RecordedBreakDecision.filter(focusIds.contains(Column("sessionId"))).fetchAll(db)
+        let evidence = StatsEvidence(commitments: commitments, closes: closes,
+                                     breakDecisions: Dictionary(uniqueKeysWithValues: breaks.map { ($0.sessionId, $0.decision) }),
+                                     tasks: taskRows, tags: tagsByTask)
+        let buckets = StatsEventBuckets(events)
+        let days = statsDays(history.days, events: buckets, evidence: evidence, tagId: nil, today: today, doneAt: doneAt, calendar: range.calendar)
+        let metrics = statsMetrics(history.days, events: buckets, evidence: evidence, tagId: nil)
+        let tags = Dictionary(grouping: tagsByTask.values.flatMap { $0 }, by: \.id)
+            .values.compactMap(\.first).sorted { ($0.name, $0.id) < ($1.name, $1.id) }
+            .map { tag in
+                StatsTag(tag: tag, metrics: statsMetrics(history.days, events: buckets, evidence: evidence, tagId: tag.id),
+                         days: statsDays(history.days, events: buckets, evidence: evidence, tagId: tag.id, today: today, doneAt: doneAt, calendar: range.calendar),
+                         weeks: statsWeeks(history.days, events: buckets, evidence: evidence, tagId: tag.id, today: today))
+            }
+        return StatsReport(from: from, through: through, takenAt: now, timeZoneIdentifier: history.timeZoneIdentifier,
+                           isPartial: through == today, provenance: StatsProvenance(),
+                           missingData: StatsMissingData(commitmentSnapshotsUnavailable: metrics.legacyCommittedPlanCount > 0, historicalCoverageUnknown: true,
+                                                        blockerCoverageUnknown: true, missingRatingCount: metrics.quality.missingRatingCount,
+                                                        missingTaskReferenceCount: focus.filter { $0.task == nil }.count,
+                                                        missingCategoryReferenceCount: focus.filter { $0.category == nil }.count,
+                                                        unresolvedBlockSessionEventCount: metrics.blocks.unresolvedSessionEventCount,
+                                                        missingBreakDecisionCount: metrics.breaks.missingDecisionCount,
+                                                        missingCompletionTimestampCount: taskRows.values.filter { $0.status == .done && doneAt[$0.id] == nil }.count,
+                                                        committedTasksMissingCurrentReferences: commitments.values.flatMap(\.tasks).filter { taskRows[$0.taskId] == nil }.count),
+                           metrics: metrics, days: days,
+                           weeks: statsWeeks(history.days, events: buckets, evidence: evidence, tagId: nil, today: today), tags: tags,
+                           streak: statsStreak(days, today: today))
     }
 }
 

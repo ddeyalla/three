@@ -126,7 +126,7 @@ extension Store {
                 throw ThreeError.invalid("This day already has a completed planning attempt. Existing work is preserved.")
             }
             // A timer may end later today. Leave admission open until it does.
-            if try runningSession(db) != nil {
+            if try runningSession(db, settlingAt: now) != nil {
                 if trigger == .test { throw ThreeError.invalid("Stop the timer before testing planning.") }
                 return nil
             }
@@ -182,7 +182,7 @@ extension Store {
                   try DayPlan.filter(Column("day") == context.day).fetchCount(db) == 0 else {
                 throw ThreeError.invalid("Scheduled planning cannot replace existing work or write a second draft.")
             }
-            guard try runningSession(db) == nil else { throw ThreeError.alreadyRunning }
+            guard try runningSession(db, settlingAt: now) == nil else { throw ThreeError.alreadyRunning }
             let plan = try planRow(context.day, source: .routine, db)
             for task in tasks { _ = try insertTask(task, plan: plan, source: .routine, db) }
             run.draftPlanId = plan.id

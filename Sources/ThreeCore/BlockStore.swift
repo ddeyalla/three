@@ -39,7 +39,8 @@ extension Store {
     // MARK: Reads
 
     public func blockStatus(now: Date = Date(), calendar: Calendar = .current) throws -> BlockStatus {
-        try db.read { db in
+        try settleExpiredPause(now: now)
+        return try db.read { db in
             let midnight = calendar.startOfDay(for: now)
             let hits = try Row.fetchAll(db, sql: """
                 SELECT ruleId, COUNT(*) AS n FROM blockEvent WHERE action = 'blocked' AND at >= ? GROUP BY ruleId
@@ -59,7 +60,8 @@ extension Store {
     }
 
     public func blockPolicy(now: Date = Date(), calendar: Calendar = .current) throws -> BlockPolicy {
-        try db.read { try blockPolicy(now: now, calendar: calendar, $0) }
+        try settleExpiredPause(now: now)
+        return try db.read { try blockPolicy(now: now, calendar: calendar, $0) }
     }
 
     func blockPolicy(now: Date, calendar: Calendar, _ db: Database) throws -> BlockPolicy {
@@ -70,7 +72,7 @@ extension Store {
     private func blockPolicy(now: Date, calendar: Calendar, rules: [BlockRule], windows: [FocusWindow],
                              _ db: Database) throws -> BlockPolicy {
         var running: RunningFocus?
-        if let s = try Session.filter(Column("endedAt") == nil).fetchOne(db), s.kind == .focus {
+        if let s = try runningSession(db), s.kind == .focus {
             let task = try s.taskId.flatMap { try FocusTask.fetchOne(db, key: $0) }
             let category = try task.flatMap { try Category.fetchOne(db, key: $0.categoryId) }
             running = RunningFocus(session: s, taskTitle: task?.title, categoryColor: category?.colorHex, strict: task?.strict ?? false)
