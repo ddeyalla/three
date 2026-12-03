@@ -322,7 +322,7 @@ extension ClockTime {
 extension ChromeSetup {
     /// This copy of Three's own helper and extension, and Chrome's data folder. THREE_CHROME_DATA points that folder
     /// elsewhere, so QA and tests never touch a real Chrome profile. Release builds keep it: native QA runs relabelled
-    /// release bundles with it (scripts/verification/bpro-396-runtime.sh), and without it they'd fall back to real Chrome.
+    /// release bundles with it (docs/verification/bpro-399-final-review.md), and without it they'd use the real Chrome folder.
     static var forThisApp: ChromeSetup {
         let app = Bundle.main.bundleURL
         let chrome = ProcessInfo.processInfo.environment["THREE_CHROME_DATA"].map { URL(fileURLWithPath: $0, isDirectory: true) }
