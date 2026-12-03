@@ -62,6 +62,10 @@ public final class Store: @unchecked Sendable {
         let fm = FileManager.default
         try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
                                attributes: [.posixPermissions: 0o700])
+        // Creating the file, switching it to WAL and migrating all race when two processes open a new database
+        // at once (Chrome can start two hosts): GRDB's migrator reads applied migrations outside its transaction.
+        let lock = try Self.lockForSetup(beside: url)
+        defer { close(lock) }
         if !fm.fileExists(atPath: url.path) {
             fm.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
         }
@@ -79,6 +83,20 @@ public final class Store: @unchecked Sendable {
                 }
             }
         }
+    }
+
+    /// Holds an exclusive lock on a file beside the database until the returned descriptor is closed.
+    private static func lockForSetup(beside url: URL) throws -> Int32 {
+        let fd = open(url.path + "-setup.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        while flock(fd, LOCK_EX) != 0 {
+            guard errno == EINTR else {
+                let code = POSIXErrorCode(rawValue: errno) ?? .EIO
+                close(fd)
+                throw POSIXError(code)
+            }
+        }
+        return fd
     }
 
     private static var migrator: DatabaseMigrator {
