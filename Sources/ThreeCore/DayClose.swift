@@ -168,7 +168,8 @@ extension Store {
                        arguments: [plan.id, now, json])
     }
 
-    public func planCommitment(for day: DayKey) throws -> PlanCommitment? {
+    /// The frozen commitment for a day. Internal: only tests read it directly; stats and history read it themselves.
+    func planCommitment(for day: DayKey) throws -> PlanCommitment? {
         try db.read { db in
             guard let plan = try DayPlan.filter(Column("day") == day && Column("deletedAt") == nil).fetchOne(db) else { return nil }
             return try planCommitment(plan.id, db)
