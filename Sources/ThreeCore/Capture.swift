@@ -7,10 +7,7 @@ extension Store {
     // MARK: Preferences
 
     func preferences(_ db: Database) throws -> Preferences {
-        guard let json = try String.fetchOne(db, sql: "SELECT value FROM preference WHERE key = 'timer'") else {
-            return Preferences()
-        }
-        return (try? JSONDecoder().decode(Preferences.self, from: Data(json.utf8))) ?? Preferences()
+        try stored(Preferences.self, db)
     }
 
     public func preferences() throws -> Preferences {
@@ -18,14 +15,21 @@ extension Store {
     }
 
     public func setPreferences(_ p: Preferences) throws {
-        let checks = [(p.sessionMinutes, 5...240), (p.shortBreakMinutes, 1...60), (p.longBreakMinutes, 1...120),
-                      (p.longBreakAfterMinutes, 15...600), (p.defaultBlockMinutes, 5...480)]
-        guard checks.allSatisfy({ $0.1.contains($0.0) }) else { throw ThreeError.invalid("That length is out of range.") }
-        let json = String(decoding: try JSONEncoder().encode(p), as: UTF8.self)
-        try write { db in
-            try db.execute(sql: "INSERT INTO preference(key, value) VALUES('timer', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                           arguments: [json])
-        }
+        try save(p)
+    }
+
+    /// Reads, changes and saves the timer defaults in one transaction, so a concurrent change to another field
+    /// is never overwritten. A change that leaves them as they were writes nothing and signals nothing.
+    /// Returns the defaults as they now stand.
+    @discardableResult
+    public func updatePreferences(_ change: (inout Preferences) throws -> Void) throws -> Preferences {
+        try write(signalIf: \.changed) { db in
+            let old = try preferences(db)
+            var new = old
+            try change(&new)
+            if new != old { try save(new, db) }
+            return (preferences: new, changed: new != old)
+        }.preferences
     }
 
     // MARK: Inbox
@@ -100,15 +104,26 @@ extension Store {
     }
 
     public func setStep(_ id: String, done: Bool? = nil, title: String? = nil) throws {
-        try write { db in
-            guard var step = try Step.fetchOne(db, key: id) else { throw ThreeError.invalid("No such step.") }
-            _ = try editableTask(step.taskId, db)
+        try editStep(id) { step in
             if let done { step.done = done }
             if let title {
                 let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !clean.isEmpty else { throw ThreeError.invalid("A step needs a title.") }
                 step.title = clean
             }
+        }
+    }
+
+    /// Flips a step between done and not done, reading its current state in the same transaction.
+    public func toggleStep(_ id: String) throws {
+        try editStep(id) { $0.done.toggle() }
+    }
+
+    private func editStep(_ id: String, _ change: (inout Step) throws -> Void) throws {
+        try write { db in
+            guard var step = try Step.fetchOne(db, key: id) else { throw ThreeError.invalid("No such step.") }
+            _ = try editableTask(step.taskId, db)
+            try change(&step)
             step.updatedAt = Date()
             try step.update(db)
         }
@@ -119,6 +134,16 @@ extension Store {
             guard let step = try Step.fetchOne(db, key: id) else { throw ThreeError.invalid("No such step.") }
             _ = try editableTask(step.taskId, db)
             _ = try Step.deleteOne(db, key: id)
+        }
+    }
+
+    // MARK: Tags
+
+    /// Adds every named tag to one task in one transaction: they all land, or none do. New names become tags.
+    public func addTags(_ names: [String], to taskId: String) throws {
+        try write { db in
+            _ = try editableTask(taskId, db)
+            try link(taskId, to: names, db)
         }
     }
 

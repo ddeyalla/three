@@ -115,3 +115,79 @@ private func legacyDraft(_ store: Store, day: DayKey) throws -> FocusTask {
                               continuation: .stop, breakDecision: .taken)
     }
 }
+
+// MARK: Edits that read and write in one transaction
+
+@Test func togglingAStepFlipsItEachTime() throws {
+    let store = try consolidationStore()
+    let task = try store.addTask(work("Stepped"), day: .today, source: .cli)
+    let step = try store.addStep(to: task.id, title: "First")
+    try store.toggleStep(step.id)
+    #expect(try store.snapshot().tasks.first?.steps.first?.done == true)
+    try store.toggleStep(step.id)
+    #expect(try store.snapshot().tasks.first?.steps.first?.done == false)
+    #expect(throws: ThreeError.invalid("No such step.")) { try store.toggleStep("missing") }
+}
+
+@Test func addingSeveralTagsIsAllOrNothing() throws {
+    let store = try consolidationStore()
+    let task = try store.addTask(work("Tagged"), day: .today, source: .cli)
+    #expect(throws: ThreeError.invalid("A tag needs a name.")) { try store.addTags(["launch", "@"], to: task.id) }
+    #expect(try store.snapshot().tasks.first?.tags.isEmpty == true)
+    #expect(try store.tags(includeArchived: true).isEmpty)
+    try store.addTags(["launch", "onboarding", "Launch"], to: task.id)
+    #expect(Set(try store.snapshot().tasks.first?.tags.map(\.name) ?? []) == ["launch", "onboarding"])
+}
+
+private func storedPreferenceCount(_ store: Store) throws -> Int {
+    try store.db.read { try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM preference") ?? 0 }
+}
+
+@Test func updatingPreferencesWritesOnlyARealChange() throws {
+    let store = try consolidationStore()
+    let before = try storedPreferenceCount(store)
+    #expect(try store.updatePreferences { _ in } == Preferences())
+    #expect(try store.updatePreferences { $0.sessionMinutes = 45 } == Preferences())
+    #expect(try storedPreferenceCount(store) == before)
+
+    let saved = try store.updatePreferences { $0.sessionMinutes = 50 }
+    #expect(saved.sessionMinutes == 50)
+    #expect(try store.preferences() == saved)
+    #expect(throws: ThreeError.invalid("That length is out of range.")) {
+        try store.updatePreferences { $0.shortBreakMinutes = 0; $0.defaultBlockMinutes = 30 }
+    }
+    #expect(try store.preferences() == saved)
+}
+
+// MARK: Stored preferences
+
+@Test func eachPreferenceKeyKeepsItsCorruptionPolicy() throws {
+    let store = try consolidationStore()
+    try store.db.write { db in
+        for key in ["timer", "planning", "dayClose"] {
+            try db.execute(sql: "INSERT INTO preference(key, value) VALUES(?, 'not json') ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                           arguments: [key])
+        }
+    }
+    // Timer defaults fall back; settings that start work on their own refuse to guess.
+    #expect(try store.preferences() == Preferences())
+    #expect(throws: (any Error).self) { try store.planningSettings() }
+    #expect(throws: (any Error).self) { try store.dayCloseSettings() }
+    // Saving replaces the unreadable value under the same key.
+    try store.setPreferences(Preferences())
+    try store.setPlanningSettings(PlanningSettings())
+    try store.setDayCloseSettings(DayCloseSettings())
+    #expect(try store.planningSettings() == PlanningSettings())
+    #expect(try store.dayCloseSettings() == DayCloseSettings())
+}
+
+@Test func dailyTimesAreExactlyHoursAndMinutes() {
+    for valid in ["00:00", "09:30", "23:59"] { #expect(ClockTime(dailyTime: valid) != nil, "\(valid)") }
+    for invalid in ["9:30", "24:00", "12:60", "+9:30", " 9:30", "09:30 ", "0930", "09:3", ""] {
+        #expect(ClockTime(dailyTime: invalid) == nil, "\(invalid)")
+    }
+    #expect(ClockTime(minuteOfDay: 0)?.minutes == 0)
+    #expect(ClockTime(minuteOfDay: 1439)?.minutes == 1439)
+    #expect(ClockTime(minuteOfDay: 1440) == nil)
+    #expect(ClockTime(minuteOfDay: -1) == nil)
+}

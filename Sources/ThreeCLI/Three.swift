@@ -447,7 +447,7 @@ struct Steps: ParsableCommand {
             let s = try store()
             let steps = try ref.row(s).steps
             guard (1...max(1, steps.count)).contains(number), number <= steps.count else { throw ValidationError("No step \(number).") }
-            try s.setStep(steps[number - 1].id, done: !steps[number - 1].done)
+            try s.toggleStep(steps[number - 1].id)
             printDay(try s.snapshot())
         }
     }
@@ -701,7 +701,7 @@ struct Tags: ParsableCommand {
         func run() throws {
             let s = try store()
             let row = try s.resolveTask(task)
-            for name in names { try s.addTag(name, to: row.id) }
+            try s.addTags(names, to: row.id)
             printDay(try s.snapshot())
         }
     }
@@ -757,13 +757,16 @@ struct Settings: ParsableCommand {
 
     func run() throws {
         let s = try store()
-        var p = try s.preferences()
-        if let session { p.sessionMinutes = try parseMinutes(session) }
-        if let shortBreak { p.shortBreakMinutes = try parseMinutes(shortBreak) }
-        if let longBreak { p.longBreakMinutes = try parseMinutes(longBreak) }
-        if let longBreakAfter { p.longBreakAfterMinutes = try parseMinutes(longBreakAfter) }
-        if let block { p.defaultBlockMinutes = try parseMinutes(block) }
-        if p != (try s.preferences()) { try s.setPreferences(p) }
+        let session = try self.session.map(parseMinutes), shortBreak = try self.shortBreak.map(parseMinutes)
+        let longBreak = try self.longBreak.map(parseMinutes), longBreakAfter = try self.longBreakAfter.map(parseMinutes)
+        let block = try self.block.map(parseMinutes)
+        let p = try s.updatePreferences { p in
+            if let session { p.sessionMinutes = session }
+            if let shortBreak { p.shortBreakMinutes = shortBreak }
+            if let longBreak { p.longBreakMinutes = longBreak }
+            if let longBreakAfter { p.longBreakAfterMinutes = longBreakAfter }
+            if let block { p.defaultBlockMinutes = block }
+        }
         if common.json { return try emit(p) }
         print("""
         session          \(p.sessionMinutes)m

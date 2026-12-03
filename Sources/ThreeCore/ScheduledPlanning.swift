@@ -12,16 +12,11 @@ public struct PlanningSettings: Codable, Equatable, Sendable {
     public static let defaultCommand = #"codex exec --ignore-user-config --ephemeral --skip-git-repo-check --sandbox read-only --cd "$THREE_PLANNING_DIRECTORY" --config "$THREE_CODEX_MCP_CONFIG" "$THREE_PLANNING_PROMPT""#
 
     public func isDue(at now: Date, calendar: Calendar = .current) -> Bool {
-        let parts = localTime.split(separator: ":").compactMap { Int($0) }
-        guard parts.count == 2 else { return false }
-        let components = calendar.dateComponents([.hour, .minute], from: now)
-        return (components.hour! * 60 + components.minute!) >= parts[0] * 60 + parts[1]
+        ClockTime(dailyTime: localTime)?.isReached(at: now, calendar: calendar) ?? false
     }
 
     func validate() throws {
-        let parts = localTime.split(separator: ":", omittingEmptySubsequences: false)
-        guard parts.count == 2, parts.allSatisfy({ $0.count == 2 && $0.allSatisfy { $0.isASCII && $0.isNumber } }),
-              let hour = Int(parts[0]), let minute = Int(parts[1]), (0...23).contains(hour), (0...59).contains(minute) else {
+        guard ClockTime(dailyTime: localTime) != nil else {
             throw ThreeError.invalid("Planning time must use local HH:mm, from 00:00 through 23:59.")
         }
         guard !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, command.utf8.count <= 16_384,
@@ -94,18 +89,11 @@ extension Store {
     }
 
     private func planningSettings(_ db: Database) throws -> PlanningSettings {
-        guard let json = try String.fetchOne(db, sql: "SELECT value FROM preference WHERE key = 'planning'") else { return PlanningSettings() }
-        let settings = try JSONDecoder().decode(PlanningSettings.self, from: Data(json.utf8))
-        try settings.validate()
-        return settings
+        try stored(PlanningSettings.self, db)
     }
 
     public func setPlanningSettings(_ settings: PlanningSettings) throws {
-        try settings.validate()
-        let json = String(decoding: try JSONEncoder().encode(settings), as: UTF8.self)
-        try write { db in
-            try db.execute(sql: "INSERT INTO preference(key,value) VALUES('planning',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", arguments: [json])
-        }
+        try save(settings)
     }
 
     public func latestPlanningRun() throws -> PlanningRun? {

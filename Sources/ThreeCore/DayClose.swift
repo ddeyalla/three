@@ -4,6 +4,10 @@ import GRDB
 public struct DayCloseSettings: Codable, Equatable, Sendable {
     public var closeMinute: Int = 22 * 60
     public init() {}
+
+    func validate() throws {
+        guard ClockTime(minuteOfDay: closeMinute) != nil else { throw ThreeError.invalid("Choose a time within the day.") }
+    }
 }
 
 public struct CommittedTask: Codable, Equatable, Sendable {
@@ -148,21 +152,11 @@ extension Store {
     }
 
     func dayCloseSettings(_ db: Database) throws -> DayCloseSettings {
-        guard let value = try String.fetchOne(db, sql: "SELECT value FROM preference WHERE key = 'dayClose'") else {
-            return DayCloseSettings()
-        }
-        let settings = try JSONDecoder().decode(DayCloseSettings.self, from: Data(value.utf8))
-        guard (0..<1440).contains(settings.closeMinute) else { throw ThreeError.invalid("Choose a time within the day.") }
-        return settings
+        try stored(DayCloseSettings.self, db)
     }
 
     public func setDayCloseSettings(_ settings: DayCloseSettings) throws {
-        guard (0..<1440).contains(settings.closeMinute) else { throw ThreeError.invalid("Choose a time within the day.") }
-        let json = String(decoding: try JSONEncoder().encode(settings), as: UTF8.self)
-        try write { db in
-            try db.execute(sql: "INSERT INTO preference(key, value) VALUES('dayClose', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                           arguments: [json])
-        }
+        try save(settings)
     }
 
     func captureCommitment(_ plan: DayPlan, at now: Date, _ db: Database) throws {
