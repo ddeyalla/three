@@ -78,7 +78,7 @@ def storage(database):
             "bytes": database.stat().st_size, "tables": counts}
 
 
-SCHEMA = "v13-read-indexes"
+SCHEMA = "v14-data-revision"
 
 
 def check_schema(db):
