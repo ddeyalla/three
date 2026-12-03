@@ -67,7 +67,9 @@ cat > "$APP/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-codesign --force --sign - "$APP/Contents/Helpers/three-native-host"
-codesign --force --sign - "$APP/Contents/Helpers/three"
-codesign --force --sign - "$APP"
+# Hardened runtime: no injected libraries or DYLD_ variables, no debugger attach. Three needs no entitlements:
+# it links only system libraries, starts helpers as plain processes and sends no Apple events.
+codesign --force --options runtime --sign - "$APP/Contents/Helpers/three-native-host"
+codesign --force --options runtime --sign - "$APP/Contents/Helpers/three"
+codesign --force --options runtime --sign - "$APP"
 echo "Built $APP ($VERSION build $BUILD)"
