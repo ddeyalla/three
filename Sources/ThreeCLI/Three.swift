@@ -180,11 +180,8 @@ func parseRecoveryGapID(_ raw: String) throws -> String {
 }
 
 func parseRecoveryDecision(_ raw: String) throws -> RecoveryDecision {
-    switch raw {
-    case "keep": return .keep
-    case "trim": return .trim
-    default: throw ThreeError.invalid("Recovery decision must be keep or trim.")
-    }
+    guard let decision = RecoveryDecision(rawValue: raw) else { throw ThreeError.invalid("Recovery decision must be keep or trim.") }
+    return decision
 }
 
 struct RecoveryCommand: ParsableCommand {

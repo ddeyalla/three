@@ -26,7 +26,7 @@ public enum RecoveryState: String, Codable, DatabaseValueConvertible, Sendable {
     case observing, review, notRequired, kept, trimmed
 }
 
-public enum RecoveryDecision: Sendable { case keep, trim }
+public enum RecoveryDecision: String, CaseIterable, Codable, Sendable { case keep, trim }
 
 public struct RecoveryGap: Codable, Equatable, Identifiable, FetchableRecord, PersistableRecord, Sendable {
     public static let databaseTableName = "recoveryGap"
