@@ -5,17 +5,14 @@ import ThreeCore
 /// A small floating glass panel, centred over the app. Never full-screen, never modal.
 @MainActor
 final class ReflectionPanelController {
-    private unowned let model: AppModel
+    /// The panel's view for a presentation, with the app's environment. Set once by AppModel.
+    var content: (ReflectionPresentation) -> AnyView = { _ in AnyView(EmptyView()) }
     private var panel: NSPanel?
-
-    init(model: AppModel) { self.model = model }
 
     func show(_ presentation: ReflectionPresentation, takeFocus: Bool) {
         let panel = self.panel ?? makePanel()
         self.panel = panel
-        let host = NSHostingView(rootView: ReflectionView(presentation: presentation, breakMinutes: model.suggestedBreakMinutes(),
-                                                          dismiss: { [weak self] in self?.model.closeReflection() })
-            .environment(model))
+        let host = NSHostingView(rootView: content(presentation))
         // Clip to the glass shape so no square corners or shadow show around it.
         host.wantsLayer = true
         host.layer?.cornerRadius = Radius.panel

@@ -20,7 +20,8 @@ final class AppModel {
     private(set) var revision: Int64 = 0
     private(set) var now = Date()
     var error: String?
-    private(set) var notificationError: String?
+    let notifier: TimerNotificationScheduler
+    var notificationError: String? { notifier.error }
     /// Minutes dragged on the dial while idle; nil follows the selected task.
     var dialOverride: Int?
     var selectedTaskId: String?
@@ -41,7 +42,8 @@ final class AppModel {
     /// The Review sheet (Day · History · Trends) is open on this section; nil when closed.
     var reviewSection: ReviewSection?
     var reviewingRecovery = false
-    private(set) var reflectionPresentation: ReflectionPresentation?
+    let reflections: ReflectionCoordinator
+    var reflectionPresentation: ReflectionPresentation? { reflections.presentation }
     var destination: Destination = .today
     /// The card opened in place in Inbox, Upcoming or Done, or the tag opened in Tags.
     var expandedTaskId: String?
@@ -58,27 +60,13 @@ final class AppModel {
 
     @ObservationIgnored private var signalToken: Int32 = 0
     @ObservationIgnored private var ticker: Timer?
-    /// The block (session + planned length) whose end already opened the panel.
-    /// Extending changes the length, which re-arms it, whoever extended.
-    @ObservationIgnored private var reflectedBlock: String?
-    @ObservationIgnored private var scheduledNotification: (id: String, end: Date)?
-    @ObservationIgnored private var notificationRevision = 0
-    /// The session whose pending request was last removed because it must not be scheduled, so a long pause
-    /// doesn't remove it again every second.
-    @ObservationIgnored private var withdrawnSessionID: String?
-    /// Whether the first reconcile has asked for timer requests left from before launch.
-    @ObservationIgnored private var sweptStaleTimers = false
-    @ObservationIgnored private var reflectionNote = ""
-    @ObservationIgnored lazy var reflection = ReflectionPanelController(model: self)
     @ObservationIgnored lazy var appBlocker = AppBlocker(model: self)
     @ObservationIgnored lazy var blockOverlay = BlockOverlayController(model: self)
     @ObservationIgnored private var systemObservers: [NSObjectProtocol] = []
     @ObservationIgnored private var closeCursor: DayKey?
     @ObservationIgnored private var nextCloseCheck = Date.distantPast
     @ObservationIgnored private let clock: () -> RecoveryInstant
-    @ObservationIgnored private let notifications: TimerNotificationDelivery
     @ObservationIgnored private let runsSystemEffects: Bool
-    @ObservationIgnored private var suspendedReflectionID: String?
     /// How many full reloads ran, for tests that hold the app to one reload per change.
     @ObservationIgnored private(set) var reloadCount = 0
     /// When the running session's pause reaches its limit and ends (PRODUCT §6). The tick compares the clock with
@@ -89,13 +77,14 @@ final class AppModel {
          notifications: TimerNotificationDelivery = .system, runsSystemEffects: Bool = true) {
         var loadedRevision: Int64 = 0
         self.clock = clock
-        self.notifications = notifications
+        notifier = TimerNotificationScheduler(delivery: notifications)
         self.runsSystemEffects = runsSystemEffects
         let date = clock().date
         now = date
         do {
             store = try suppliedStore ?? Store()
             recovery = SleepRecoveryController(store: store, clock: clock)
+            reflections = ReflectionCoordinator(recovery: recovery, clock: clock, runsSystemEffects: runsSystemEffects)
             if runsSystemEffects { recovery.start() }
             else { recovery.receive(.relaunched) }
             planning = try PlanningController(store: store)
@@ -120,6 +109,13 @@ final class AppModel {
         }
         revision = loadedRevision
         pauseDeadline = snapshot.running?.pauseExpiry
+        notifier.runningSessionID = { [weak self] in self?.running?.id }
+        reflections.panel.content = { [weak self] presentation in
+            guard let self else { return AnyView(EmptyView()) }
+            return AnyView(ReflectionView(presentation: presentation, breakMinutes: suggestedBreakMinutes(),
+                                          dismiss: { [weak self] in self?.closeReflection() })
+                .environment(self))
+        }
         // THREE_OPEN=inbox|upcoming|done|tags opens on that view, and day|history|trends opens
         // the Review sheet there, for screenshots and scripts. Anything else stays on Today.
         if let open = ProcessInfo.processInfo.environment["THREE_OPEN"] {
@@ -184,14 +180,8 @@ final class AppModel {
 
     private func invalidateRecovery(_ affectedIDs: Set<String>) {
         guard !affectedIDs.isEmpty else { return }
-        let ids = affectedIDs.sorted()
-        notifications.removePending(ids)
-        notifications.removeDelivered(ids)
-        if let scheduledNotification, affectedIDs.contains(scheduledNotification.id) {
-            self.scheduledNotification = nil
-            notificationRevision += 1
-        }
-        if let running, affectedIDs.contains(running.id) { reflectedBlock = nil }
+        notifier.invalidate(affectedIDs)
+        if let running, affectedIDs.contains(running.id) { reflections.rearm() }
     }
 
     // MARK: Derived
@@ -254,20 +244,15 @@ final class AppModel {
         try? store.finishBreakIfDue(now: now)
         reconcile()
         reconcileReflection()
-        if case .live(let prompt, _) = reflectionPresentation?.content, !recovery.suspendsReconciliation(for: running), now >= prompt.deadline {
+        if let prompt = reflections.expiredPrompt(running: running, now: now) {
             do {
-                if try store.deferReflection(prompt, note: reflectionNote, now: now) { hideReflection() }
+                if try store.deferReflection(prompt, note: reflections.note, now: now) { hideReflection() }
                 reload()
             } catch {
                 self.error = error.localizedDescription
             }
         }
-        if let running, running.kind == .focus, !running.isPaused, !recovery.suspendsReconciliation(for: running),
-           running.remaining(at: now) <= 0, reflectedBlock != blockKey(running), reflectionPresentation == nil {
-            reflectedBlock = blockKey(running)
-            if runsSystemEffects, UserDefaults.standard.object(forKey: "chime") as? Bool ?? true { NSSound(named: "Glass")?.play() }
-            showReflection(.live(ReflectionPrompt(session: running, openedAt: now), task: runningTask))
-        }
+        reflections.promptIfBlockEnded(running: running, task: runningTask, now: now)
     }
 
     @discardableResult
@@ -375,71 +360,12 @@ final class AppModel {
 
     /// Keeps the one pending notification in step with the running session, whoever changed it.
     private func reconcile() {
-        if !sweptStaleTimers {
-            // A request left by a session that ended while Three was closed (`three stop`, an expired pause) would
-            // still fire as "Time's up". Once per launch, drop every timer request that isn't the running session's.
-            sweptStaleTimers = true
-            notifications.pendingTimerIDs { [weak self] ids in
-                Task { @MainActor in self?.removeStaleTimers(ids) }
-            }
-        }
-        guard let running, !running.isPaused, !recovery.suspendsReconciliation(for: running), running.remaining(at: now) > 0 else {
-            var stale: [String] = []
-            if let scheduled = scheduledNotification {
-                stale.append(scheduled.id)
-                scheduledNotification = nil
-                notificationRevision += 1
-            }
-            // A request from before launch, such as one left by a pause made while Three was closed, would still
-            // fire. Remove the session's own request once, not on every tick.
-            if let running, withdrawnSessionID != running.id, !stale.contains(running.id) { stale.append(running.id) }
-            if !stale.isEmpty { notifications.removePending(stale) }
-            withdrawnSessionID = running?.id
-            return
-        }
-        withdrawnSessionID = nil
-        if let s = scheduledNotification, s.id == running.id, s.end == running.plannedEnd { return }
-        let content = UNMutableNotificationContent()
-        content.userInfo = TimerNotificationIdentity(session: running).userInfo
-        if running.kind == .focus {
-            content.categoryIdentifier = TimerNotificationRoute.focusCategory
-            content.title = "Time's up: \(runningTask?.task.title ?? "focus block")"
-            content.body = "How did it go?"
-        } else {
-            content.categoryIdentifier = TimerNotificationRoute.breakCategory
-            content.title = "Break's over"
-            content.body = snapshot.nextTask.map { "Next: \($0.task.title) (\($0.task.blockMinutes)m)" } ?? "Nice work today."
-        }
-        content.sound = .default
-        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: max(1, running.plannedEnd.timeIntervalSince(now)), repeats: false)
-        if let old = scheduledNotification { notifications.removePending([old.id]) }
-        let id = running.id, end = running.plannedEnd
-        notificationRevision += 1
-        let revision = notificationRevision
-        scheduledNotification = (running.id, running.plannedEnd)
-        notifications.add(UNNotificationRequest(identifier: id, content: content, trigger: trigger)) { [weak self] message in
-            Task { @MainActor in
-                guard let self, self.scheduledNotification?.id == id,
-                      self.scheduledNotification?.end == end, self.notificationRevision == revision else { return }
-                self.notificationError = message.map { "Timer reminder could not be scheduled. \($0)" }
-            }
-        }
-    }
-
-    /// Decided when the pending list arrives, not at launch: the running session's own request stays.
-    private func removeStaleTimers(_ ids: [String]) {
-        let keep = Set([running?.id, scheduledNotification?.id].compactMap { $0 })
-        let stale = ids.filter { !keep.contains($0) }
-        if !stale.isEmpty { notifications.removePending(stale) }
+        notifier.reconcile(running: running, taskTitle: runningTask?.task.title, nextTask: snapshot.nextTask,
+                           suspended: recovery.suspendsReconciliation(for: running), now: now)
     }
 
     func retryTimerNotification() {
-        if let old = scheduledNotification {
-            notifications.removePending([old.id])
-        }
-        notificationRevision += 1
-        scheduledNotification = nil
-        notificationError = nil
+        notifier.retry()
         reload()
     }
 
@@ -458,7 +384,7 @@ final class AppModel {
         case .openMain:
             if hasRecoveryNotice { reviewRecovery() }
         case .stale:
-            notificationError = "This reminder no longer matches the timer. Your current timer was left unchanged."
+            notifier.error = "This reminder no longer matches the timer. Your current timer was left unchanged."
         }
     }
 
@@ -518,13 +444,7 @@ final class AppModel {
     func finishEarly() {
         recovery.refresh()
         if recovery.suspendsReconciliation(for: running) { reviewRecovery(); return }
-        if reflectionPresentation != nil {
-            if runsSystemEffects { reflection.activate() }
-            return
-        }
-        guard let running, running.kind == .focus else { return }
-        reflectedBlock = blockKey(running)
-        showReflection(.live(ReflectionPrompt(session: running, openedAt: clock().date), task: runningTask), takeFocus: true)
+        reflections.openEarly(running: running, task: runningTask)
     }
 
     /// The break the reflection's Start break button would take now. It reads the database, so callers cache it.
@@ -532,18 +452,9 @@ final class AppModel {
         (try? store.suggestedBreakMinutes(now: clock().date)) ?? snapshot.preferences.shortBreakMinutes
     }
 
-    private func blockKey(_ s: Session) -> String { "\(s.id)/\(s.plannedSeconds)/\(s.plannedEnd.timeIntervalSince1970)" }
+    func reviewReflection(_ saved: DeferredReflection) { reflections.review(saved) }
 
-    func reviewReflection(_ saved: DeferredReflection) {
-        guard reflectionPresentation == nil else { return }
-        showReflection(.saved(saved))
-    }
-
-    func reflectionActivity(note: String) {
-        guard case .live(let prompt, let task) = reflectionPresentation?.content else { return }
-        reflectionNote = note
-        reflectionPresentation?.content = .live(ReflectionPrompt(session: prompt.session, openedAt: clock().date), task: task)
-    }
+    func reflectionActivity(note: String) { reflections.activity(note: note) }
 
     func dismissReflection(_ saved: DeferredReflection) {
         if perform({ try store.dismissDeferredReflection(saved.id) }), reflectionPresentation?.session.id == saved.id {
@@ -555,55 +466,14 @@ final class AppModel {
         if case .saved(let saved) = reflectionPresentation?.content {
             dismissReflection(saved)
         } else {
-            // Closing a prompt opened before the planned end keeps the timer as it is, so the end still prompts.
-            if let running, running.remaining(at: clock().date) > 0 { reflectedBlock = nil }
-            hideReflection()
+            reflections.closeLive(running: running)
         }
     }
 
-    func hideReflection() {
-        reflectionPresentation = nil
-        suspendedReflectionID = nil
-        if runsSystemEffects { reflection.hide() }
-    }
-
-    private func showReflection(_ presentation: ReflectionPresentation, takeFocus: Bool = false) {
-        reflectionPresentation = presentation
-        reflectionNote = presentation.session.note ?? ""
-        if runsSystemEffects { reflection.show(presentation, takeFocus: takeFocus || presentation.isSaved) }
-    }
+    func hideReflection() { reflections.hide() }
 
     private func reconcileReflection() {
-        if case .live(let prompt, _) = reflectionPresentation?.content, let running {
-            var expected = prompt.session
-            expected.recoveryTrimSeconds = running.recoveryTrimSeconds
-            let sameBlock = ReflectionPrompt(session: expected, openedAt: prompt.openedAt).matches(running)
-            if sameBlock {
-                if recovery.suspendsReconciliation(for: running) {
-                    suspendedReflectionID = running.id
-                    if prompt.session.recoveryTrimSeconds != running.recoveryTrimSeconds {
-                        reflectionPresentation?.content = .live(ReflectionPrompt(session: running, openedAt: prompt.openedAt), task: runningTask)
-                    }
-                } else if suspendedReflectionID == running.id || prompt.session.recoveryTrimSeconds != running.recoveryTrimSeconds {
-                    reflectionPresentation?.content = .live(ReflectionPrompt(session: running, openedAt: now), task: runningTask)
-                    suspendedReflectionID = nil
-                    reflectedBlock = blockKey(running)
-                }
-            }
-        }
-        switch reflectionPresentation?.content {
-        case .live(let prompt, _) where !prompt.matches(running):
-            hideReflection()
-            if running?.isPaused == true { reflectedBlock = nil }
-        case .saved(let saved):
-            if let current = deferredReflections.first(where: { $0.id == saved.id }) {
-                if current.session != saved.session { reflectionPresentation?.content = .saved(current) }
-            } else {
-                hideReflection()
-            }
-        default:
-            break
-        }
+        reflections.reconcile(running: running, task: runningTask, deferred: deferredReflections, now: now)
     }
 
     /// Opens the panel where a person asks for one rule for five minutes. Only ever from Three's own UI. The menu that
