@@ -32,6 +32,27 @@ public struct BlockStatus: Sendable {
     public func liveBrowsers(at now: Date) -> [BrowserConnection] { browsers.filter { $0.isLive(at: now) } }
 }
 
+/// What adding one block target did.
+public struct BlockRuleAddition: Sendable {
+    public enum Outcome: Sendable, Equatable {
+        /// A new rule.
+        case added
+        /// The same rule existed but was off; it is on again.
+        case reenabled
+        /// The same rule was already on.
+        case alreadyBlocked
+        /// An enabled parent domain already covers the target; `rule` is that parent.
+        case covered
+    }
+
+    /// The rule that now covers the target.
+    public let rule: BlockRule
+    public let outcome: Outcome
+
+    /// Blocked before this call, by the same rule or a broader one.
+    public var wasAlreadyBlocked: Bool { outcome == .alreadyBlocked || outcome == .covered }
+}
+
 extension Store {
     /// Hits on one rule closer together than this count once, so a reload storm can't flood the log.
     static let hitDedupeWindow: TimeInterval = 10
@@ -124,31 +145,40 @@ extension Store {
     /// an enabled parent rule returns that rule instead of adding a redundant one.
     @discardableResult
     public func addBlockRules(_ targets: [BlockTarget], now: Date = Date()) throws -> [BlockRule] {
+        try addBlockRulesReportingOutcome(targets, now: now).map(\.rule)
+    }
+
+    /// `addBlockRules`, also saying whether each target was already blocked. The check and the insert share one
+    /// transaction, so two writers adding the same site can't both see it as new.
+    @discardableResult
+    public func addBlockRulesReportingOutcome(_ targets: [BlockTarget], now: Date = Date()) throws -> [BlockRuleAddition] {
         try write { db in
             let previousCount = try enabledDomainCount(db)
-            let rules = try targets.map { target in
+            let additions = try targets.map { target -> BlockRuleAddition in
                 if let row = try Row.fetchOne(db, sql: """
                     SELECT * FROM blockRule WHERE deletedAt IS NULL AND kind = ? AND value = ? COLLATE NOCASE
                     """, arguments: [target.kind, target.value]) {
-                    if !(row["enabled"] as Bool) {
+                    let wasEnabled: Bool = row["enabled"]
+                    if !wasEnabled {
                         try db.execute(sql: "UPDATE blockRule SET enabled = 1, updatedAt = ? WHERE id = ?", arguments: [now, row["id"]])
                     }
-                    return BlockRule(id: row["id"], target: target, enabled: true, createdAt: row["createdAt"])
+                    let rule = BlockRule(id: row["id"], target: target, enabled: true, createdAt: row["createdAt"])
+                    return BlockRuleAddition(rule: rule, outcome: wasEnabled ? .alreadyBlocked : .reenabled)
                 }
                 if case .domain(let d) = target, let parent = try blockRules(db).first(where: {
                     guard $0.enabled, case .domain(let p) = $0.target else { return false }
                     return p.covers(d)
                 }) {
-                    return parent
+                    return BlockRuleAddition(rule: parent, outcome: .covered)
                 }
                 let rule = BlockRule(id: UUID().uuidString, target: target, enabled: true, createdAt: now)
                 try db.execute(sql: """
                     INSERT INTO blockRule (id, kind, value, enabled, createdAt, updatedAt) VALUES (?, ?, ?, 1, ?, ?)
                     """, arguments: [rule.id, target.kind, target.value, now, now])
-                return rule
+                return BlockRuleAddition(rule: rule, outcome: .added)
             }
             try requireSupportedRuleCount(previousCount: previousCount, db)
-            return rules
+            return additions
         }
     }
 
@@ -197,17 +227,6 @@ extension Store {
         }
     }
 
-    /// Disabling is loosening, so it waits for blocking to end. Enabling is always allowed.
-    public func setBlockRule(_ id: String, enabled: Bool, now: Date = Date(), calendar: Calendar = .current) throws {
-        try write { db in
-            guard try ruleExists(id, db) else { throw BlockError.noSuchRule(id) }
-            if !enabled { try requireBlockingOff(now: now, calendar: calendar, db) }
-            let previousCount = try enabledDomainCount(db)
-            try db.execute(sql: "UPDATE blockRule SET enabled = ?, updatedAt = ? WHERE id = ?", arguments: [enabled, now, id])
-            if enabled { try requireSupportedRuleCount(previousCount: previousCount, db) }
-        }
-    }
-
     /// A disabled rule blocks nothing, so it can go at any time; an enabled one waits for blocking to end.
     public func removeBlockRule(_ id: String, now: Date = Date(), calendar: Calendar = .current) throws {
         try write { db in
@@ -249,17 +268,13 @@ extension Store {
         guard !policy.isActive else { throw BlockError.protectionActive(until: policy.until) }
     }
 
-    private func ruleExists(_ id: String, _ db: Database) throws -> Bool {
-        try String.fetchOne(db, sql: "SELECT id FROM blockRule WHERE id = ? AND deletedAt IS NULL", arguments: [id]) != nil
-    }
-
     // MARK: Events
 
     /// Logs that a rule in force stopped a site or app. Returns false, writing nothing, when the rule isn't in force
     /// right now or was hit within the last few seconds.
     @discardableResult
     public func recordBlockHit(ruleId: String, now: Date = Date(), calendar: Calendar = .current) throws -> Bool {
-        let recorded = try db.write { db -> Bool in
+        try write(signalIf: { $0 }) { db -> Bool in
             let policy = try blockPolicy(now: now, calendar: calendar, db)
             guard policy.blocked.contains(where: { $0.id == ruleId }) else { return false }
             let recent = try Int.fetchOne(db, sql: """
@@ -270,8 +285,6 @@ extension Store {
                            arguments: [UUID().uuidString, now, ruleId, policy.focus?.sessionId])
             return true
         }
-        if recorded { ChangeSignal.post(databasePath: db.path) }
-        return recorded
     }
 
     /// Opens one rule for five minutes while blocking is on, logged with the reason. Refused during a strict

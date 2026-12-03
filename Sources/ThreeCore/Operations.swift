@@ -240,7 +240,9 @@ extension Store {
         let pattern = id.replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "%", with: "\\%").replacingOccurrences(of: "_", with: "\\_") + "%"
         return try db.read { db in
-            if let exact = try FocusTask.fetchOne(db, sql: "SELECT * FROM task WHERE deletedAt IS NULL AND upper(id) = ?", arguments: [id]) {
+            // Ids are stored uppercase, so the primary key finds a full id; upper(id) covers any that aren't.
+            if let exact = try FocusTask.fetchOne(db, sql: "SELECT * FROM task WHERE deletedAt IS NULL AND id = ?", arguments: [id])
+                ?? FocusTask.fetchOne(db, sql: "SELECT * FROM task WHERE deletedAt IS NULL AND upper(id) = ?", arguments: [id]) {
                 return try rows(for: [exact], db)[0]
             }
             let matches = try FocusTask.fetchAll(db, sql: "SELECT * FROM task WHERE deletedAt IS NULL AND upper(id) LIKE ? ESCAPE '\\' LIMIT 2",
@@ -311,9 +313,13 @@ extension Store {
             guard commit || plan.status == .draft else {
                 throw ThreeError.invalid("A draft cannot replace a committed plan. Replan explicitly with commit=true.")
             }
-            let worked = Set(try String.fetchAll(db, sql: "SELECT DISTINCT taskId FROM session WHERE taskId IS NOT NULL"))
+            let live = try liveTasks(plan.id, db)
+            let candidates = live.filter { $0.status == .todo && $0.carriedFromTaskId == nil }.map(\.id)
+            let worked = candidates.isEmpty ? [] : Set(try String.fetchAll(db, sql: """
+                SELECT DISTINCT taskId FROM session WHERE taskId IN (\(databaseQuestionMarks(count: candidates.count)))
+                """, arguments: StatementArguments(candidates)))
             var kept = 0
-            for var t in try liveTasks(plan.id, db) {
+            for var t in live {
                 guard t.status == .todo && !worked.contains(t.id) && t.carriedFromTaskId == nil else {
                     if t.status.countsTowardPlan { kept += 1 }
                     continue

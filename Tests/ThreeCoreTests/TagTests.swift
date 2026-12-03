@@ -90,7 +90,7 @@ private func work(_ store: Store, _ taskId: String, minutes: Int, now: Date = Da
     let row = try #require(try store.snapshot().tasks.first)
     #expect(row.task.title == "Old task")
     #expect(row.tags.isEmpty)
-    try store.setTags(row.id, ["Legacy", "Cleanup"])
+    try store.addTags(["Legacy", "Cleanup"], to: row.id)
     #expect(try store.snapshot().tasks.first?.tags.map(\.name) == ["Cleanup", "Legacy"])
     #expect(try store.db.read { try Row.fetchAll($0, sql: "PRAGMA foreign_key_check") }.isEmpty)
 }

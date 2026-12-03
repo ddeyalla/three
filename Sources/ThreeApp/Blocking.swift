@@ -11,9 +11,7 @@ struct BlockingState {
     var policy: BlockPolicy { status.policy }
 
     /// Live profiles that can act on every site and run this build's extension. Anything less can't redirect a tab.
-    var workingProfiles: [BrowserConnection] {
-        status.liveBrowsers(at: now).filter { $0.hostAccess && $0.extensionVersion == ChromeExtension.version }
-    }
+    var workingProfiles: [BrowserConnection] { status.workingBrowsers(at: now) }
 
     var blockedSites: [BlockRule] { policy.blocked.filter(\.isSite) }
     var blockedApps: [BlockRule] { policy.blocked.filter { !$0.isSite } }
@@ -26,23 +24,11 @@ struct BlockingState {
     /// Blocking is on and rules are in force, but nothing on this Mac can enforce them.
     var isDegraded: Bool { policy.isActive && !policy.blocked.isEmpty && !isEnforcing }
 
-    /// What an Unblock for 5 Minutes menu lists: every rule in force, each openable or covered by a broader one, then
-    /// the rules already open. Empty while blocking is off or the running task is strict, so those menus offer nothing.
-    var unblockOptions: [UnblockOption] {
-        guard policy.isActive, !policy.strict else { return [] }
-        let blocked = policy.blocked.map { rule in
-            policy.coveringRule(for: rule).map { UnblockOption.covered(rule, by: $0) } ?? .available(rule)
-        }
-        let open = policy.exceptions.compactMap { e in
-            status.rules.first { $0.id == e.ruleId }.map { UnblockOption.alreadyOpen($0, until: e.expiresAt) }
-        }
-        return blocked + open
-    }
+    /// What an Unblock for 5 Minutes menu lists; empty while blocking is off or the running task is strict.
+    var unblockOptions: [UnblockOption] { status.unblockOptions }
 
     /// The rule with this id if it can be opened now. A menu can outlive the state it was drawn from.
-    func availableRule(id: String) -> BlockRule? {
-        unblockOptions.lazy.compactMap(\.availableRule).first { $0.id == id }
-    }
+    func availableRule(id: String) -> BlockRule? { status.availableRule(id: id) }
 
     /// The Settings status value: "Off", "On until 3:45 PM", or that sites aren't being blocked.
     var value: String {
@@ -135,42 +121,7 @@ struct BlockingState {
     }
 }
 
-/// One rule in an Unblock for 5 Minutes menu, and whether it can be opened now.
-enum UnblockOption: Hashable, Identifiable {
-    case available(BlockRule)
-    /// A broader rule also blocks this site, so opening it alone wouldn't help.
-    case covered(BlockRule, by: BlockRule)
-    case alreadyOpen(BlockRule, until: Date)
-
-    var availableRule: BlockRule? {
-        guard case .available(let rule) = self else { return nil }
-        return rule
-    }
-
-    var id: String {
-        switch self {
-        case .available(let rule), .covered(let rule, _): rule.id
-        case .alreadyOpen(let rule, _): "open-\(rule.id)"
-        }
-    }
-}
-
 extension BlockRule {
-    var isSite: Bool {
-        if case .domain = target { return true }
-        return false
-    }
-
-    var domain: BlockDomain? {
-        if case .domain(let d) = target { return d }
-        return nil
-    }
-
-    var bundleID: AppBundleID? {
-        if case .app(let id) = target { return id }
-        return nil
-    }
-
     /// The domain, or the app's name when it's installed.
     var name: String {
         switch target {
@@ -203,7 +154,7 @@ struct ChromeLink: Equatable {
 
     init(manifest: ChromeSetup.ManifestStatus, launcher: String, browsers: [BrowserConnection], chromeRunning: Bool, now: Date) {
         let live = browsers.filter { $0.isLive(at: now) }
-        let working = live.filter { $0.hostAccess && $0.extensionVersion == ChromeExtension.version }
+        let working = live.filter { $0.canBlock(at: now) }
         let profiles = { (n: Int) in "\(n) profile\(n == 1 ? "" : "s")" }
         if manifest == .foreign {
             self.init("Can't connect", "Another app's file is where Chrome looks for Three's connection.", .none)
@@ -240,44 +191,21 @@ struct ChromeLink: Equatable {
     }
 }
 
-/// Focus-hours windows that share a start and end, shown and edited as one row. Stored one per weekday.
-struct FocusHoursGroup: Identifiable, Equatable {
-    let ids: [String]
-    let days: [Weekday]
-    let start: ClockTime
-    let end: ClockTime
-
-    var id: String { ids.joined(separator: ",") }
-    var isOvernight: Bool { end.minutes == 1440 || end <= start }
-
-    static func groups(_ windows: [FocusWindow]) -> [FocusHoursGroup] {
-        var order: [String] = []
-        var found: [String: [FocusWindow]] = [:]
-        for w in windows {
-            let key = "\(w.start.minutes)-\(w.end.minutes)"
-            if found[key] == nil { order.append(key) }
-            found[key, default: []].append(w)
-        }
-        return order.map { key in
-            let ws = found[key]!.sorted { $0.weekday < $1.weekday }
-            return FocusHoursGroup(ids: ws.map(\.id), days: ws.map(\.weekday), start: ws[0].start, end: ws[0].end)
-        }
-    }
-
+extension FocusHoursGroup {
     /// "Mon–Fri", "Weekends", "Every day" or "Mon, Wed, Fri", in the Mac's language.
     static func dayLabel(_ days: [Weekday]) -> String {
-        let sorted = Array(Set(days)).sorted()
-        if sorted.count == 7 { return "Every day" }
-        if sorted == [.saturday, .sunday] { return "Weekends" }
-        if sorted.count >= 3, sorted.last!.rawValue - sorted.first!.rawValue == sorted.count - 1 {
-            return "\(sorted.first!.short)–\(sorted.last!.short)"
+        switch DaySpan(days) {
+        case .everyDay: "Every day"
+        case .weekends: "Weekends"
+        case .run(let first, let last): "\(first.short)–\(last.short)"
+        case .list(let days): days.map(\.short).joined(separator: ", ")
         }
-        return sorted.map(\.short).joined(separator: ", ")
     }
 
-    /// "10:00 AM – 1:00 PM", with "(next day)" when it runs past midnight.
+    /// "10:00 AM – 1:00 PM", with "(next day)" when it ends on the next day, including at midnight: a 12-hour
+    /// "12:00 AM" end would otherwise read as the start of the same day.
     var timeLabel: String {
-        "\(start.formatted) – \(end.formatted)\(isOvernight ? " (next day)" : "")"
+        "\(start.formatted) – \(end.formatted)\(endsNextDay ? " (next day)" : "")"
     }
 }
 

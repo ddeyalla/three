@@ -160,28 +160,20 @@ struct ConnectChrome: ParsableCommand {
 // MARK: Output
 
 func hoursLines(_ windows: [FocusWindow]) -> [String] {
-    var groups: [(start: ClockTime, end: ClockTime, days: [Weekday])] = []
-    for w in windows {
-        if let i = groups.firstIndex(where: { $0.start == w.start && $0.end == w.end }) {
-            groups[i].days.append(w.weekday)
-        } else {
-            groups.append((w.start, w.end, [w.weekday]))
-        }
-    }
-    return groups.map { g in
-        "\(dayLabel(g.days)) \(g.start)-\(g.end)\(g.end <= g.start ? " (ends the next day)" : "")"
+    FocusHoursGroup.groups(windows).map { g in
+        "\(dayLabel(g.daySpan)) \(g.start)-\(g.end)\(g.isOvernight ? " (ends the next day)" : "")"
     }
 }
 
-/// "Mon-Fri" for a run of three or more days, else "Mon, Wed".
-func dayLabel(_ days: [Weekday]) -> String {
-    let sorted = days.sorted()
-    if sorted.count == 7 { return "Every day" }
+/// "Mon-Fri" for a run of three or more days, else "Mon, Wed". The weekend is a list here: "Sat, Sun".
+func dayLabel(_ span: DaySpan) -> String {
     let name = { (d: Weekday) in d.shortName.prefix(1).uppercased() + d.shortName.dropFirst() }
-    if sorted.count >= 3, sorted.last!.rawValue - sorted.first!.rawValue == sorted.count - 1 {
-        return "\(name(sorted.first!))-\(name(sorted.last!))"
+    return switch span {
+    case .everyDay: "Every day"
+    case .weekends: "Sat, Sun"
+    case .run(let first, let last): "\(name(first))-\(name(last))"
+    case .list(let days): days.map(name).joined(separator: ", ")
     }
-    return sorted.map(name).joined(separator: ", ")
 }
 
 func printBlockStatus(_ status: BlockStatus) {
@@ -201,8 +193,8 @@ func printBlockStatus(_ status: BlockStatus) {
     } else {
         print("Blocking off\(p.nextChange.map { " · focus hours start \($0.formatted(.dateTime.weekday(.abbreviated).hour().minute()))" } ?? "")")
     }
-    let sites = status.rules.filter { if case .domain = $0.target { true } else { false } }
-    let apps = status.rules.filter { if case .app = $0.target { true } else { false } }
+    let sites = status.rules.filter(\.isSite)
+    let apps = status.rules.filter { !$0.isSite }
     func list(_ rules: [BlockRule]) -> String {
         rules.map { r in
             var s = r.target.value

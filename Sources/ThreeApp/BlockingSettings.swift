@@ -188,13 +188,13 @@ struct BlockingSettings: View {
         }
     }
 
-    /// The Store hands back the rule that now covers the site, so a rule that existed before is a duplicate.
+    /// The Store says, from inside the same write, whether the site was already blocked by this or a broader rule.
     /// Typed bundle identifiers and .app paths arrive here as apps, by the same rule as `three block add`.
     private func add(_ target: BlockTarget) {
         do {
-            let before = Set(try model.store.blockStatus().rules.filter(\.enabled).map(\.id))
-            let rule = try model.store.addBlockRule(target)
-            if before.contains(rule.id) {
+            guard let addition = try model.store.addBlockRulesReportingOutcome([target]).first else { return }
+            let rule = addition.rule
+            if addition.wasAlreadyBlocked {
                 listNote = ListNote(message: rule.target == target
                                     ? "\(target.value) is already on your list."
                                     : "\(target.value) is already covered by \(rule.target.value).", isProblem: false)
@@ -220,7 +220,6 @@ struct BlockingSettings: View {
         panel.message = "Choose apps to hide during focus."
         guard panel.runModal() == .OK else { return }
         var notes: [String] = []
-        let before = Set((try? model.store.blockStatus().rules.filter(\.enabled).map(\.id)) ?? [])
         for url in panel.urls {
             let name = FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
             guard let id = Bundle(url: url)?.bundleIdentifier else {
@@ -232,8 +231,8 @@ struct BlockingSettings: View {
                 continue
             }
             do {
-                let rule = try model.store.addBlockRule(.app(AppBundleID(parsing: id)))
-                if before.contains(rule.id) { notes.append("\(name) is already on your list.") }
+                let addition = try model.store.addBlockRulesReportingOutcome([.app(AppBundleID(parsing: id))]).first
+                if addition?.wasAlreadyBlocked == true { notes.append("\(name) is already on your list.") }
             } catch BlockError.protectedApp {
                 notes.append(id.lowercased().hasPrefix("com.deyalla.three") ? "Three can't block itself." : "Three can't block \(name). Your Mac needs it.")
             } catch {

@@ -230,15 +230,6 @@ extension Store {
         }
     }
 
-    /// Replaces a task's tags with `names`, creating any that don't exist yet.
-    public func setTags(_ taskId: String, _ names: [String]) throws {
-        try write { db in
-            _ = try editableTask(taskId, db)
-            try db.execute(sql: "DELETE FROM taskTag WHERE taskId = ?", arguments: [taskId])
-            try link(taskId, to: names, db)
-        }
-    }
-
     public func addTag(_ name: String, to taskId: String) throws {
         try write { db in
             _ = try editableTask(taskId, db)

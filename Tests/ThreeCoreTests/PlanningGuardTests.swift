@@ -125,7 +125,7 @@ private func proposed(_ title: String) -> NewTask {
         #expect(throws: ThreeError.self) { try store.removeStep(step.id) }
         #expect(throws: ThreeError.self) { try store.addTag("new", to: task.id) }
         #expect(throws: ThreeError.self) { try store.removeTag(before.tags[0].id, from: task.id) }
-        #expect(throws: ThreeError.self) { try store.setTags(task.id, ["replaced"]) }
+        #expect(throws: ThreeError.self) { try store.addTags(["replaced", "another"], to: task.id) }
         #expect(try store.db.read { try Step.fetchAll($0) } == before.steps)
         #expect(try store.db.read { try Tag.fetchAll($0) } == before.tags)
     }

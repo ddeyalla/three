@@ -249,7 +249,8 @@ struct BlockingStateTests {
         let saved = try s.addFocusHours(FocusHours(days: [.monday], start: start, end: end))
         let group = try #require(FocusHoursGroup.groups(saved).first)
         #expect(ClockTime.windowEnd(group.end.date) == group.end)
-        #expect(group.isOvernight)
+        // A window ending at 24:00 ends at midnight, not past it, but its end still falls on the next day.
+        #expect(!group.isOvernight && group.endsNextDay)
 
         let overnightEnd = ClockTime(minutes: 120)!
         #expect(ClockTime.windowEnd(overnightEnd.date) == overnightEnd)
